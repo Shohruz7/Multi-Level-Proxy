@@ -133,17 +133,28 @@ mod tests {
             let (socket, _) = listener.accept().await.unwrap();
             let mut server = h2::server::handshake(socket).await.unwrap();
             while let Some(Ok((_, mut respond))) = server.accept().await {
-                let mut body = respond
-                    .send_response(http::Response::new(()), false)
+                let response = http::Response::builder()
+                    .header("content-length", 5)
+                    .body(())
                     .unwrap();
+                let mut body = respond.send_response(response, false).unwrap();
                 body.send_data("hello".into(), true).unwrap();
             }
         });
 
         let uri: http::Uri = format!("http://{addr}/").parse().unwrap();
         let sender = connect(&uri).await.unwrap();
-        let sample = crate::one_request(sender, uri, tokio::time::Instant::now()).await;
+        let reader = crate::Reader {
+            rate: Some(50),
+            owed: Arc::default(),
+        };
+        let sample = crate::one_request(sender, uri, tokio::time::Instant::now(), &reader).await;
         assert_eq!(sample.outcome, crate::Outcome::Ok);
+
+        // Five octets at fifty a second, all of them owed at first and none left.
+        assert!(sample.service_us >= 100_000, "{} us", sample.service_us);
+        let count = |n: &std::sync::atomic::AtomicI64| n.load(std::sync::atomic::Ordering::Relaxed);
+        assert_eq!((count(&reader.owed.peak), count(&reader.owed.now)), (5, 0));
     }
 
     #[tokio::test]

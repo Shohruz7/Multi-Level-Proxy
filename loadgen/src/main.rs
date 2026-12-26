@@ -44,12 +44,16 @@
 //! loadgen --url http://127.0.0.1:8080/ --rate 20000    # h2c, straight to a backend
 //! ```
 //!
+//! `--read-rate` makes every client a slow reader, which is what a proxy's
+//! backpressure is for; the last CSV column is then the most response body that
+//! was promised and not yet received at once.
+//!
 //! `--closed-loop` runs the `h2load` shape instead, so the two methodologies can
 //! be compared on one target in one afternoon — which is the most direct way to
 //! see how much a closed loop flatters a tail.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context, bail};
@@ -179,6 +183,8 @@ struct Config {
     rate: Option<u64>,
     /// In-flight requests per connection, closed-loop mode only.
     streams: usize,
+    /// Octets per second each response is read at. `None` = as fast as it comes.
+    read_rate: Option<u64>,
     duration: Duration,
     warmup: Duration,
     label: String,
@@ -206,6 +212,7 @@ fn parse_args() -> anyhow::Result<Config> {
         connections: 50,
         rate: None,
         streams: 20,
+        read_rate: None,
         duration: Duration::from_secs(30),
         warmup: Duration::from_secs(3),
         label: "run".to_string(),
@@ -222,6 +229,9 @@ fn parse_args() -> anyhow::Result<Config> {
             "--rate" | "-r" => config.rate = Some(value()?.parse()?),
             "--closed-loop" => config.rate = None,
             "--streams" | "-m" => config.streams = value()?.parse()?,
+            "--read-rate" => {
+                config.read_rate = Some(value()?.parse().context("--read-rate")?);
+            }
             "--duration" | "-D" => config.duration = Duration::from_secs_f64(value()?.parse()?),
             "--warmup" => config.warmup = Duration::from_secs_f64(value()?.parse()?),
             "--label" => config.label = value()?,
@@ -230,12 +240,15 @@ fn parse_args() -> anyhow::Result<Config> {
                 eprintln!(
                     "loadgen --url URL [--rate REQ/S | --closed-loop] [--connections N] \
                      [--streams N] [--duration S] [--warmup S] [--label NAME] \
-                     [--workers N]"
+                     [--workers N] [--read-rate OCTETS/S]"
                 );
                 std::process::exit(0);
             }
             other => bail!("unknown argument {other}"),
         }
+    }
+    if config.read_rate == Some(0) {
+        bail!("--read-rate must be at least 1");
     }
     if config.connections == 0 {
         bail!("--connections must be at least 1");
@@ -261,6 +274,10 @@ async fn run(config: Config) -> anyhow::Result<()> {
         },
     );
 
+    let reader = Reader {
+        rate: config.read_rate,
+        owed: Arc::default(),
+    };
     let (tx, mut rx) = mpsc::unbounded_channel::<Sample>();
     let started = Instant::now();
     let measure_from = started + config.warmup;
@@ -279,6 +296,7 @@ async fn run(config: Config) -> anyhow::Result<()> {
                 measure_from,
                 tx,
                 Arc::clone(&dispatched),
+                reader.clone(),
             );
             // `spawn_blocking` rather than joining inline: the scheduler thread
             // runs to the deadline and joining it from an async context would
@@ -297,6 +315,7 @@ async fn run(config: Config) -> anyhow::Result<()> {
                 measure_from,
                 tx,
                 Arc::clone(&dispatched),
+                reader.clone(),
             )
             .await
         }
@@ -319,6 +338,7 @@ async fn run(config: Config) -> anyhow::Result<()> {
         &mut samples,
         &tally,
         dispatched.load(Ordering::Relaxed),
+        reader.owed.peak.load(Ordering::Relaxed),
     );
     Ok(())
 }
@@ -387,6 +407,7 @@ fn open_loop(
     measure_from: Instant,
     tx: mpsc::UnboundedSender<Sample>,
     dispatched: Arc<AtomicU64>,
+    reader: Reader,
 ) -> std::thread::JoinHandle<()> {
     let handle = tokio::runtime::Handle::current();
 
@@ -398,9 +419,10 @@ fn open_loop(
         let sender = senders[w % senders.len()].clone();
         let uri = uri.clone();
         let out = tx.clone();
+        let reader = reader.clone();
         handle.spawn(async move {
             while let Some(intended) = job_rx.recv().await {
-                let sample = one_request(sender.clone(), uri.clone(), intended).await;
+                let sample = one_request(sender.clone(), uri.clone(), intended, &reader).await;
                 if intended >= measure_from {
                     let _ = out.send(sample);
                 }
@@ -471,6 +493,7 @@ async fn closed_loop(
     measure_from: Instant,
     tx: mpsc::UnboundedSender<Sample>,
     dispatched: Arc<AtomicU64>,
+    reader: Reader,
 ) {
     let mut workers = Vec::new();
     for sender in senders.iter() {
@@ -479,13 +502,14 @@ async fn closed_loop(
             let uri = uri.clone();
             let tx = tx.clone();
             let dispatched = Arc::clone(&dispatched);
+            let reader = reader.clone();
             workers.push(tokio::spawn(async move {
                 while Instant::now() < deadline {
                     let at = Instant::now();
                     if at >= measure_from {
                         dispatched.fetch_add(1, Ordering::Relaxed);
                     }
-                    let sample = one_request(sender.clone(), uri.clone(), at).await;
+                    let sample = one_request(sender.clone(), uri.clone(), at, &reader).await;
                     if at >= measure_from {
                         let _ = tx.send(sample);
                     }
@@ -498,6 +522,52 @@ async fn closed_loop(
     }
 }
 
+/// How response bodies are read, and how much of them is still to come.
+#[derive(Clone)]
+struct Reader {
+    rate: Option<u64>,
+    owed: Arc<Outstanding>,
+}
+
+/// Response octets promised by a `content-length` and not yet received, over all
+/// streams. Counted here, at the client, because "in flight" inferred as streams
+/// x body size also counts streams whose response never started.
+#[derive(Default)]
+struct Outstanding {
+    now: AtomicI64,
+    peak: AtomicI64,
+}
+
+/// One response's share of [`Outstanding`], returned if the stream dies early.
+struct Owed<'a> {
+    total: &'a Outstanding,
+    left: i64,
+}
+
+impl Reader {
+    fn owe(&self, length: i64) -> Owed<'_> {
+        let now = self.owed.now.fetch_add(length, Ordering::Relaxed) + length;
+        self.owed.peak.fetch_max(now, Ordering::Relaxed);
+        Owed {
+            total: &self.owed,
+            left: length,
+        }
+    }
+}
+
+impl Owed<'_> {
+    fn received(&mut self, n: usize) {
+        self.left -= n as i64;
+        self.total.now.fetch_sub(n as i64, Ordering::Relaxed);
+    }
+}
+
+impl Drop for Owed<'_> {
+    fn drop(&mut self) {
+        self.total.now.fetch_sub(self.left, Ordering::Relaxed);
+    }
+}
+
 /// Issue one request and read its whole body.
 ///
 /// `intended` is when the schedule said this should have gone out. In closed-loop
@@ -507,6 +577,7 @@ async fn one_request(
     sender: h2::client::SendRequest<bytes::Bytes>,
     uri: http::Uri,
     intended: Instant,
+    reader: &Reader,
 ) -> Sample {
     let sent = Instant::now();
     let finish = |outcome: Outcome| {
@@ -543,6 +614,12 @@ async fn one_request(
         Err(err) => return finish(Outcome::from_h2(&err)),
     };
     let status_ok = response.status().is_success();
+    let length = response
+        .headers()
+        .get(http::header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok()?.parse().ok())
+        .unwrap_or(0);
+    let mut owed = reader.owe(length);
     let mut body = response.into_body();
     while let Some(chunk) = body.data().await {
         match chunk {
@@ -551,6 +628,13 @@ async fn one_request(
                 // generator itself becomes the slow client and measures its own
                 // backpressure.
                 let _ = body.flow_control().release_capacity(chunk.len());
+                owed.received(chunk.len());
+                // Pacing after the release leaves at most one client window
+                // sent ahead of the reader; everything else is upstream of us.
+                if let Some(rate) = reader.rate {
+                    let pause = chunk.len() as f64 / rate as f64;
+                    tokio::time::sleep(Duration::from_secs_f64(pause)).await;
+                }
             }
             Err(err) => return finish(Outcome::from_h2(&err)),
         }
@@ -563,7 +647,7 @@ async fn one_request(
 }
 
 /// Print the run as one CSV row plus a human summary on stderr.
-fn report(config: &Config, samples: &mut [Sample], tally: &Tally, dispatched: u64) {
+fn report(config: &Config, samples: &mut [Sample], tally: &Tally, dispatched: u64, peak_owed: i64) {
     let failures = tally.total();
     if samples.is_empty() {
         eprintln!("no samples — target unreachable?");
@@ -571,7 +655,7 @@ fn report(config: &Config, samples: &mut [Sample], tally: &Tally, dispatched: u6
             "label,mode,connections,rate_offered,duration_s,completed,failed,\
              achieved_rps,p50_ms,p90_ms,p99_ms,p999_ms,max_ms,\
              closed_loop_p99_ms,dispatch_lag_p99_ms,\
-             failed_status,failed_refused,failed_reset,failed_transport"
+             failed_status,failed_refused,failed_reset,failed_transport,peak_owed_bytes"
         );
         return;
     }
@@ -604,11 +688,11 @@ fn report(config: &Config, samples: &mut [Sample], tally: &Tally, dispatched: u6
         "label,mode,connections,rate_offered,duration_s,completed,failed,\
          achieved_rps,p50_ms,p90_ms,p99_ms,p999_ms,max_ms,\
          closed_loop_p99_ms,dispatch_lag_p99_ms,\
-         failed_status,failed_refused,failed_reset,failed_transport"
+         failed_status,failed_refused,failed_reset,failed_transport,peak_owed_bytes"
     );
     println!(
         "{},{},{},{},{:.0},{},{},{:.0},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},\
-         {},{},{},{}",
+         {},{},{},{},{peak_owed}",
         config.label,
         mode,
         config.connections,
