@@ -84,7 +84,7 @@ run() {
         2>>"$RESULTS/methodology-$STAMP-loadgen.log" | tail -1)
 
   local achieved p50 p99 p999 max service lag
-  IFS=, read -r _ _ _ _ _ _ _ achieved p50 _ p99 p999 max service lag <<<"$out"
+  IFS=, read -r _ _ _ _ _ _ _ achieved p50 _ p99 p999 max service lag _ <<<"$out"
   echo "$mode,$setpoint,${achieved:-NA},${p50:-NA},${p99:-NA},${p999:-NA},${max:-NA},${service:-NA},${lag:-NA}" >> "$CSV"
   echo "  -> ${achieved:-NA} req/s delivered, p99 ${p99:-NA} ms" >&2
 }

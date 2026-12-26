@@ -199,7 +199,7 @@ step() {
   # loadgen prints: label,mode,connections,rate_offered,duration,completed,
   # failed,achieved,p50,p90,p99,p999,max,closed_p99,lag_p99
   local completed failed achieved p50 p90 p99 p999 max closed lag
-  IFS=, read -r _ _ _ _ _ completed failed achieved p50 p90 p99 p999 max closed lag <<<"$out"
+  IFS=, read -r _ _ _ _ _ completed failed achieved p50 p90 p99 p999 max closed lag _ <<<"$out"
 
   echo "$profile,$rate,${achieved:-NA},${completed:-NA},${failed:-NA},${p50:-NA},${p90:-NA},${p99:-NA},${p999:-NA},${max:-NA},${closed:-NA},${lag:-NA},${peak:-NA},$allocator" >> "$CSV"
 }
@@ -254,7 +254,7 @@ concurrency_step() {
   peak=$(step_peak "${peak_before:-}" "${peak_after:-}" "$sampled")
 
   local completed failed achieved p50 p90 p99 p999 max closed lag
-  IFS=, read -r _ _ _ _ _ completed failed achieved p50 p90 p99 p999 max closed lag <<<"$out"
+  IFS=, read -r _ _ _ _ _ completed failed achieved p50 p90 p99 p999 max closed lag _ <<<"$out"
 
   # `offered` is the in-flight count here, not a rate: in a closed loop
   # concurrency is what you set and rate is what you get, which is the opposite
