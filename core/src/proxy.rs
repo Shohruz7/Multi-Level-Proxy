@@ -44,6 +44,7 @@ use crate::pool::{Lease, Pool};
 use crate::service::{Events, RequestHead, Response, Service, ServiceEvent};
 use crate::stream::StreamId;
 use crate::upstream::ToUpstream;
+use tokio::sync::watch;
 use tokio::time::Instant;
 
 /// Live counters the daemon samples for its gauges (design doc §7).
@@ -404,9 +405,9 @@ pub struct Shared {
     /// Streams each client connection is currently allowed to open (ADR 0023).
     ///
     /// Shared with every `Connection` so the engine can advertise it without
-    /// knowing what a pool is. One relaxed load per I/O pass; a stale read costs
-    /// one pass of over-commitment and nothing else.
-    admission: Arc<std::sync::atomic::AtomicU32>,
+    /// knowing what a pool is. A channel rather than an atomic because an idle
+    /// connection has to be woken to pass a change on to its client.
+    admission: watch::Sender<u32>,
     /// The quantity the control loop actually steers: total streams admitted
     /// across every client connection. `admission` above is this divided by the
     /// number of claimants, and is only what gets advertised.
@@ -483,9 +484,7 @@ impl Shared {
             // back at one stream per second, so a three-second benchmark never
             // recovered. Overshoot on a cold start is what the pending queue is
             // sized to absorb.
-            admission: Arc::new(std::sync::atomic::AtomicU32::new(
-                tuning.max_concurrent_streams,
-            )),
+            admission: watch::Sender::new(tuning.max_concurrent_streams),
             // Unbounded until the first sample, which clamps it to
             // `ceiling x connections`. The connection count is not knowable here,
             // and seeding with the per-connection ceiling instead would advertise
@@ -499,8 +498,8 @@ impl Shared {
     }
 
     /// The handle a `Connection` advertises from.
-    pub fn admission(&self) -> Arc<std::sync::atomic::AtomicU32> {
-        Arc::clone(&self.admission)
+    pub fn admission(&self) -> watch::Receiver<u32> {
+        self.admission.subscribe()
     }
 
     /// Recompute what one client connection may open, and return it.
@@ -529,7 +528,18 @@ impl Shared {
     pub fn recompute_admission(&self) -> u32 {
         let conns = self.stats.client_conns().max(1) as u64;
         let ceiling = u64::from(self.tuning.max_concurrent_streams);
-        let ceiling_total = ceiling.saturating_mul(conns);
+        // Never invite more than the pool can hold without shedding. The loop
+        // below learns that limit by hitting it, which is too late for a burst:
+        // 500 clients with 40 requests each overran it in the first 200 ms.
+        //
+        // This is the *queue* bound, not the slot count the note above rejects.
+        // It is about ten times larger, so it never leaves the upstream idle.
+        let can_hold = (self.backends.len() * self.pool.max_conns_per_backend())
+            .saturating_mul(self.tuning.max_pending) as u64;
+        let ceiling_total = ceiling
+            .saturating_mul(conns)
+            .min(can_hold)
+            .max(u64::from(MIN_TOTAL));
 
         // Shedding is not a proxy for trouble, it *is* the failure this exists to
         // remove: a shed request is one the proxy accepted, charged itself for,
@@ -594,13 +604,17 @@ impl Shared {
 
         self.admit_total.store(next_total, Ordering::Relaxed);
         let advertised = (next_total / conns).clamp(u64::from(MIN_ADMIT), ceiling) as u32;
-        self.admission.store(advertised, Ordering::Relaxed);
+        self.admission.send_if_modified(|now| {
+            let moved = *now != advertised;
+            *now = advertised;
+            moved
+        });
         advertised
     }
 
     /// What one client connection is currently advertised, for the gauge.
     pub fn admission_advertised(&self) -> u32 {
-        self.admission.load(Ordering::Relaxed)
+        *self.admission.borrow()
     }
 
     /// The total the loop is currently steering, for the gauge.
@@ -1286,6 +1300,25 @@ mod tests {
         assert!(
             shared.admit_total() <= constrained_total,
             "arriving connections must not inflate the total the loop settled on",
+        );
+    }
+
+    #[test]
+    fn a_burst_from_every_client_at_once_fits_in_the_pool() {
+        // The loop can only learn the pool's limit by shedding at it, so a burst
+        // that arrives before the first sample has to be bounded in advance.
+        let shared = shared_with_conns(500);
+        let burst = 500 * shared.recompute_admission() as usize;
+        assert!(
+            burst <= 8 * shared.tuning.max_pending,
+            "{burst} streams invited"
+        );
+
+        // And a few clients are not throttled for it.
+        let shared = shared_with_conns(50);
+        assert_eq!(
+            shared.recompute_admission(),
+            shared.tuning.max_concurrent_streams
         );
     }
 

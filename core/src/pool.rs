@@ -49,7 +49,7 @@ use crate::upstream::{RequestId, ToUpstream, UpstreamHandle};
 /// Conservative on purpose: guessing high would pile requests onto a connection
 /// that then refuses them, and a REFUSED_STREAM costs a round trip. The real
 /// value replaces this as soon as the handshake completes.
-const ASSUMED_MAX_CONCURRENT: usize = 100;
+pub(crate) const ASSUMED_MAX_CONCURRENT: usize = 100;
 
 /// Stop leasing from a connection this close to the end of the id space, so the
 /// last few ids are never handed out in a race.
@@ -410,6 +410,10 @@ impl Pool {
     pub fn with_tuning(mut self, tuning: crate::conn::Tuning) -> Self {
         self.tuning = tuning;
         self
+    }
+
+    pub fn max_conns_per_backend(&self) -> usize {
+        self.max_conns_per_backend
     }
 
     /// Millis since this pool was built.

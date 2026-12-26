@@ -222,14 +222,19 @@ impl RawPeer {
             .expect("our SETTINGS acknowledged");
     }
 
-    /// Server role: read the preface and SETTINGS, answer with ours plus an ack.
-    pub async fn server_handshake(&mut self) {
+    /// Server role, for a test that decides for itself when SETTINGS goes out.
+    pub async fn read_preface(&mut self) {
         while self.buf.len() < PREFACE.len() {
             let n = self.io.read_buf(&mut self.buf).await.expect("read preface");
             assert!(n > 0, "peer closed before the preface");
         }
         assert_eq!(&self.buf[..PREFACE.len()], &PREFACE[..], "preface");
         let _ = self.buf.split_to(PREFACE.len());
+    }
+
+    /// Server role: read the preface and SETTINGS, answer with ours plus an ack.
+    pub async fn server_handshake(&mut self) {
+        self.read_preface().await;
         self.send(&Settings::default().to_frame()).await;
         self.send(&Frame::Settings {
             ack: true,

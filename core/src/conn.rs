@@ -58,7 +58,7 @@ use tokio::time::Instant;
 
 use bytes::{Buf, Bytes, BytesMut};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadHalf, WriteHalf};
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::{broadcast, mpsc, watch};
 use tracing::{debug, trace, warn};
 
 use crate::flow::{
@@ -88,6 +88,18 @@ pub const MAX_WRITE_QUEUE: usize = 256 * 1024;
 /// How long the last write on a dying connection may take before it is
 /// abandoned. See [`Connection::flush`].
 const FINAL_FLUSH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// How long after a peer acknowledges a lower stream limit we keep honouring the
+/// old one.
+///
+/// The acknowledgement can overtake requests: the `h2` crate, and so hyper, puts
+/// its SETTINGS ack on the wire ahead of HEADERS it had already counted against
+/// the previous limit. Enforcing at the ack refused about 25 streams on each of
+/// 500 connections at the start of a burst, all of them legitimately opened.
+///
+/// A peer that ignores the limit gains one second at `stream_ceiling`, which is
+/// what it gets anyway by never acknowledging.
+pub const REDUCTION_GRACE: Duration = Duration::from_secs(1);
 
 /// How a connection winds down when the daemon is asked to stop (§6.8, design
 /// doc §5.3).
@@ -734,7 +746,7 @@ pub struct Connection<IO, S = Echo> {
     /// `None` when nothing is driving admission - the echo responder, and every
     /// test that is not about admission - in which case the advertised limit
     /// never moves from `local_settings`.
-    admission: Option<std::sync::Arc<std::sync::atomic::AtomicU32>>,
+    admission: Option<watch::Receiver<u32>>,
     advertised_streams: u32,
     /// Whether the peer has acknowledged our SETTINGS (§6.5.3).
     ///
@@ -764,6 +776,9 @@ pub struct Connection<IO, S = Echo> {
     /// The limit the stream table is actually enforcing, which trails
     /// `advertised_streams` whenever a reduction is in flight.
     enforced_streams: u32,
+    /// When an acknowledged reduction starts being enforced; see
+    /// [`REDUCTION_GRACE`].
+    reduce_at: Option<Instant>,
     /// The static limit to enforce before the peer has acked — the value the
     /// connection was built with, independent of anything admission does.
     stream_ceiling: u32,
@@ -876,6 +891,7 @@ impl<IO: AsyncRead + AsyncWrite + Unpin, S: Service> Connection<IO, S> {
             peer_acked_settings: false,
             outstanding_settings: 0,
             enforced_streams: local_settings.max_concurrent_streams.unwrap_or(u32::MAX),
+            reduce_at: None,
             stream_ceiling: local_settings.max_concurrent_streams.unwrap_or(u32::MAX),
             peer_settings: defaults,
             open_header_block: None,
@@ -949,8 +965,8 @@ impl<IO: AsyncRead + AsyncWrite + Unpin, S: Service> Connection<IO, S> {
     /// when it does — which is what `SETTINGS_MAX_CONCURRENT_STREAMS` is for and
     /// what this proxy was not using.
     #[must_use]
-    pub fn with_admission(mut self, budget: std::sync::Arc<std::sync::atomic::AtomicU32>) -> Self {
-        let initial = budget.load(std::sync::atomic::Ordering::Relaxed);
+    pub fn with_admission(mut self, mut budget: watch::Receiver<u32>) -> Self {
+        let initial = *budget.borrow_and_update();
         self.advertised_streams = initial;
         self.local_settings.max_concurrent_streams = Some(initial);
         // Advertised now, enforced once the peer acks. The table stays at the
@@ -965,17 +981,20 @@ impl<IO: AsyncRead + AsyncWrite + Unpin, S: Service> Connection<IO, S> {
         self
     }
 
-    /// Re-advertise if the shared budget has moved. One relaxed load per pass.
+    /// Re-advertise if the shared budget has moved. One atomic load per pass.
     ///
     /// Sends a SETTINGS frame rather than only updating the local table, because
     /// a limit the peer is not told about is not admission control: the peer
     /// keeps opening streams and keeps being refused, which is the refusal storm
     /// this exists to stop.
     fn sync_admission(&mut self) -> Result<(), ConnectionError> {
-        let Some(budget) = &self.admission else {
+        let Some(budget) = &mut self.admission else {
             return Ok(());
         };
-        let want = budget.load(std::sync::atomic::Ordering::Relaxed);
+        if !budget.has_changed().unwrap_or(false) {
+            return Ok(());
+        }
+        let want = *budget.borrow_and_update();
         if want == self.advertised_streams {
             return Ok(());
         }
@@ -986,8 +1005,9 @@ impl<IO: AsyncRead + AsyncWrite + Unpin, S: Service> Connection<IO, S> {
         // *reduction* waits for the acknowledgement, because until then the peer
         // is entitled to keep opening streams under the value it last confirmed,
         // and refusing those is refusing it for not yet having heard the rule.
-        if want > self.enforced_streams {
+        if want >= self.enforced_streams {
             self.enforced_streams = want;
+            self.reduce_at = None;
             self.streams.set_max_concurrent(want);
         }
         self.queue_frame(&Frame::Settings {
@@ -1191,6 +1211,11 @@ impl<IO: AsyncRead + AsyncWrite + Unpin, S: Service> Connection<IO, S> {
         // Read the drain's next deadline out before the select, so the timer arm
         // does not have to borrow `self`.
         let drain_wake = self.draining.as_ref().map(Drain::next_wake);
+        // Not before the handshake: `fill_at_least` ticks too, and nothing there
+        // consumes the change, so this would fire forever and starve the read.
+        let quiet = self.summary.handshake_completed && self.streams.live_count() == 0;
+        let mut admission_moved = None;
+        let admission = &mut self.admission;
 
         let keep_going = tokio::select! {
             biased;
@@ -1213,6 +1238,19 @@ impl<IO: AsyncRead + AsyncWrite + Unpin, S: Service> Connection<IO, S> {
                 }
             } => {
                 drain_tick = true;
+                true
+            }
+
+            // An idle connection has nothing else to wake it, and it is the one
+            // whose next burst will be sized by a stale limit. Busy ones notice
+            // on their next pass, for one atomic load.
+            moved = async {
+                match admission {
+                    Some(budget) => budget.changed().await.is_ok(),
+                    None => std::future::pending().await,
+                }
+            }, if quiet => {
+                admission_moved = Some(moved);
                 true
             }
 
@@ -1257,6 +1295,18 @@ impl<IO: AsyncRead + AsyncWrite + Unpin, S: Service> Connection<IO, S> {
         };
 
         self.out.advance(wrote);
+        match admission_moved {
+            // `changed` marked the value seen, and `sync_admission` looks for
+            // one that is not.
+            Some(true) => {
+                if let Some(budget) = &mut self.admission {
+                    budget.mark_changed();
+                }
+            }
+            // Nothing steers this any more, and a closed channel is always ready.
+            Some(false) => self.admission = None,
+            None => {}
+        }
         if let Some(event) = event {
             self.handle_service_event(event)?;
             self.drain_service_events()?;
@@ -1640,12 +1690,9 @@ impl<IO: AsyncRead + AsyncWrite + Unpin, S: Service> Connection<IO, S> {
                 self.outstanding_settings = self.outstanding_settings.saturating_sub(1);
                 // Only once nothing of ours is still in flight is the peer
                 // provably operating under the latest value we sent.
-                if self.outstanding_settings == 0
-                    && self.admission.is_some()
-                    && self.advertised_streams != self.enforced_streams
+                if self.outstanding_settings == 0 && self.advertised_streams < self.enforced_streams
                 {
-                    self.enforced_streams = self.advertised_streams;
-                    self.streams.set_max_concurrent(self.advertised_streams);
+                    self.reduce_at = Some(Instant::now() + REDUCTION_GRACE);
                 }
             }
             Frame::Ping { data, ack: false } => {
@@ -1900,6 +1947,12 @@ impl<IO: AsyncRead + AsyncWrite + Unpin, S: Service> Connection<IO, S> {
                 "refusing a new stream: connection is draining",
             );
             return self.write_rst_stream(stream_id, ErrorCode::RefusedStream);
+        }
+
+        if self.outstanding_settings == 0 && self.reduce_at.is_some_and(|at| Instant::now() >= at) {
+            self.reduce_at = None;
+            self.enforced_streams = self.advertised_streams;
+            self.streams.set_max_concurrent(self.advertised_streams);
         }
 
         match self.streams.open_peer(stream_id) {

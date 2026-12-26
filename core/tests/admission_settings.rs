@@ -13,21 +13,19 @@
 
 mod support;
 
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
-use h2proxy_core::conn::{Connection, ErrorCode, Settings, setting_id};
+use h2proxy_core::conn::{Connection, ErrorCode, REDUCTION_GRACE, Settings, setting_id};
 use h2proxy_core::frame::Frame;
 use h2proxy_core::service::Echo;
 use h2proxy_core::stream::StreamId;
 use support::{RawPeer, header};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, watch};
 
 const TIMEOUT: Duration = Duration::from_secs(10);
 
-async fn spawn(budget: Arc<AtomicU32>) -> std::net::SocketAddr {
+async fn spawn(budget: watch::Receiver<u32>) -> std::net::SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let addr = listener.local_addr().expect("addr");
     tokio::spawn(async move {
@@ -37,7 +35,7 @@ async fn spawn(budget: Arc<AtomicU32>) -> std::net::SocketAddr {
                 return;
             };
             let shutdown = shutdown_tx.subscribe();
-            let budget = Arc::clone(&budget);
+            let budget = budget.clone();
             tokio::spawn(async move {
                 Connection::with_service(socket, shutdown, Settings::server(), Echo::new(16))
                     .with_admission(budget)
@@ -112,7 +110,7 @@ async fn the_handshake_advertises_the_budget_it_was_given() {
     // that opens its streams immediately would otherwise spend its first round
     // trip over-committed, which is exactly the window in which the measured
     // shedding happened.
-    let addr = spawn(Arc::new(AtomicU32::new(4))).await;
+    let addr = spawn(watch::Sender::new(4).subscribe()).await;
     let socket = TcpStream::connect(addr).await.expect("connect");
     let mut peer = RawPeer::new(socket);
     assert_eq!(
@@ -127,8 +125,8 @@ async fn lowering_the_budget_is_pushed_to_an_open_connection() {
     // The whole point of the shared handle: capacity is discovered while
     // connections are already open, so a budget that only applied at handshake
     // would never constrain the connections that are actually loaded.
-    let budget = Arc::new(AtomicU32::new(50));
-    let addr = spawn(Arc::clone(&budget)).await;
+    let budget = watch::Sender::new(50);
+    let addr = spawn(budget.subscribe()).await;
     let socket = TcpStream::connect(addr).await.expect("connect");
     let mut peer = RawPeer::new(socket);
     assert_eq!(
@@ -136,14 +134,9 @@ async fn lowering_the_budget_is_pushed_to_an_open_connection() {
         Some(50)
     );
 
-    budget.store(3, Ordering::Relaxed);
-    // Give the connection something to wake up for; the re-advertise happens on
-    // a pass of the I/O loop, and an idle connection is correctly parked.
-    peer.send(&Frame::Ping {
-        data: [0; 8],
-        ack: false,
-    })
-    .await;
+    // Nothing else is sent: an idle connection has to be woken by the change
+    // itself, because its next burst is the one a stale limit would oversize.
+    budget.send_replace(3);
 
     assert_eq!(
         next_advertised(&mut peer).await,
@@ -159,10 +152,12 @@ async fn a_client_that_ignores_the_setting_is_still_bounded() {
     // REFUSED_STREAM rather than a 503, because this is a stream-level protocol
     // answer and costs no response body — and because a 503 is what the
     // measured refusal storm was made of.
-    let addr = spawn(Arc::new(AtomicU32::new(2))).await;
+    let addr = spawn(watch::Sender::new(2).subscribe()).await;
     let socket = TcpStream::connect(addr).await.expect("connect");
     let mut peer = RawPeer::new(socket);
     assert_eq!(handshake_capturing_settings(&mut peer, true).await, Some(2));
+
+    tokio::time::sleep(REDUCTION_GRACE + Duration::from_millis(100)).await;
 
     // Three at once against a budget of two, none of them ended, so all three
     // want to be live simultaneously.
@@ -191,18 +186,13 @@ async fn raising_the_budget_lets_more_streams_in() {
     // The other direction, and the one that matters for recovery: a proxy that
     // throttles under load and never un-throttles has traded a cliff for a
     // ratchet.
-    let budget = Arc::new(AtomicU32::new(2));
-    let addr = spawn(Arc::clone(&budget)).await;
+    let budget = watch::Sender::new(2);
+    let addr = spawn(budget.subscribe()).await;
     let socket = TcpStream::connect(addr).await.expect("connect");
     let mut peer = RawPeer::new(socket);
     assert_eq!(handshake_capturing_settings(&mut peer, true).await, Some(2));
 
-    budget.store(8, Ordering::Relaxed);
-    peer.send(&Frame::Ping {
-        data: [1; 8],
-        ack: false,
-    })
-    .await;
+    budget.send_replace(8);
     assert_eq!(next_advertised(&mut peer).await, Some(8));
 
     // Four concurrent, which the old budget would have refused.
@@ -238,7 +228,7 @@ async fn a_peer_that_has_not_acked_yet_is_not_refused() {
     //
     // So: same tiny budget, same over-budget burst, but the peer never
     // acknowledges — and nothing may be refused.
-    let addr = spawn(Arc::new(AtomicU32::new(2))).await;
+    let addr = spawn(watch::Sender::new(2).subscribe()).await;
     let socket = TcpStream::connect(addr).await.expect("connect");
     let mut peer = RawPeer::new(socket);
     assert_eq!(
@@ -264,4 +254,54 @@ async fn a_peer_that_has_not_acked_yet_is_not_refused() {
         "a peer that has not acknowledged our SETTINGS has not been told the \
          limit, and must not be held to it",
     );
+}
+
+#[tokio::test]
+async fn streams_that_the_ack_overtook_are_not_refused() {
+    // The `h2` crate writes its SETTINGS ack ahead of HEADERS it had already
+    // counted under the old limit. Enforcing at the ack refused ~12,000 requests
+    // at the start of a 500-client burst.
+    let addr = spawn(watch::Sender::new(2).subscribe()).await;
+    let socket = TcpStream::connect(addr).await.expect("connect");
+    let mut peer = RawPeer::new(socket);
+    assert_eq!(handshake_capturing_settings(&mut peer, true).await, Some(2));
+
+    for id in [1u32, 3, 5] {
+        peer.send_headers(id, &get("/bytes/8"), false).await;
+    }
+    peer.send(&Frame::Ping {
+        data: [7; 8],
+        ack: false,
+    })
+    .await;
+
+    let first = tokio::time::timeout(
+        TIMEOUT,
+        peer.next_matching(|f| {
+            matches!(f, Frame::RstStream { .. } | Frame::Ping { ack: true, .. })
+        }),
+    )
+    .await
+    .expect("the ping is answered");
+    assert!(
+        matches!(first, Some(Frame::Ping { .. })),
+        "refused a stream the client opened before it heard the limit: {first:?}",
+    );
+}
+
+#[tokio::test]
+async fn a_change_before_the_preface_does_not_starve_the_handshake() {
+    // Waiting for the preface shares its I/O pass with the main loop but does not
+    // re-advertise, so a wake-up nobody consumed there fired forever and the
+    // socket was never read.
+    let budget = watch::Sender::new(50);
+    let addr = spawn(budget.subscribe()).await;
+    let socket = TcpStream::connect(addr).await.expect("connect");
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    budget.send_replace(3);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let mut peer = RawPeer::new(socket);
+    let shook = tokio::time::timeout(TIMEOUT, handshake_capturing_settings(&mut peer, true)).await;
+    assert_eq!(shook.expect("the handshake completes"), Some(50));
 }

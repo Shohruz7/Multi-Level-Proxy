@@ -82,7 +82,7 @@ async fn spawn_silent_backend(seen: Arc<AtomicU32>) -> SocketAddr {
     addr
 }
 
-async fn spawn_proxy(backend: SocketAddr) -> (TcpStream, Arc<Shared>) {
+async fn spawn_proxy(backend: SocketAddr, max_pending: usize) -> (TcpStream, Arc<Shared>) {
     let shared = Shared::with_tuning(
         vec![Backend::new(backend)],
         // One upstream connection, so the capacity under test is the one the
@@ -90,7 +90,7 @@ async fn spawn_proxy(backend: SocketAddr) -> (TcpStream, Arc<Shared>) {
         1,
         health::Policy::permissive(),
         Tuning {
-            max_pending: PENDING,
+            max_pending,
             ..Tuning::default()
         },
     );
@@ -130,7 +130,7 @@ fn get(path: &str) -> Vec<h2proxy_core::hpack::Header> {
 async fn past_the_queue_bound_the_proxy_sheds_with_503() {
     let seen = Arc::new(AtomicU32::new(0));
     let backend = spawn_silent_backend(Arc::clone(&seen)).await;
-    let (socket, shared) = spawn_proxy(backend).await;
+    let (socket, shared) = spawn_proxy(backend, PENDING).await;
 
     let mut peer = RawPeer::new(socket);
     peer.client_handshake().await;
@@ -229,4 +229,62 @@ async fn past_the_queue_bound_the_proxy_sheds_with_503() {
         "the shed request must never reach the backend; it saw {} of at most {capacity}",
         seen.load(Ordering::Relaxed),
     );
+}
+
+#[tokio::test]
+async fn a_burst_onto_a_new_connection_waits_for_the_backends_limit() {
+    // Until its SETTINGS arrive the backend has stated no limit, and taking that
+    // as "none" sent the whole burst at once: ~11,000 streams refused by the
+    // backend in a 500-client start, 1,500 of them twice and so by us.
+    const BURST: u32 = 150;
+    let seen = Arc::new(AtomicU32::new(0));
+    let speak = Arc::new(tokio::sync::Notify::new());
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let backend = listener.local_addr().expect("addr");
+    let (count, go) = (Arc::clone(&seen), Arc::clone(&speak));
+    tokio::spawn(async move {
+        let (socket, _) = listener.accept().await.expect("accept");
+        let mut peer = RawPeer::new(socket);
+        peer.read_preface().await;
+        loop {
+            tokio::select! {
+                _ = go.notified() => peer.send(&Frame::Settings {
+                    ack: false,
+                    params: vec![(setting_id::MAX_CONCURRENT_STREAMS, BURST)],
+                }).await,
+                frame = peer.next() => match frame {
+                    Some(Frame::Headers { .. }) => {
+                        count.fetch_add(1, Ordering::Relaxed);
+                    }
+                    Some(_) => {}
+                    None => return,
+                },
+            }
+        }
+    });
+
+    let (socket, _shared) = spawn_proxy(backend, 2 * BURST as usize).await;
+    let mut peer = RawPeer::new(socket);
+    peer.client_handshake().await;
+    for n in 0..BURST {
+        peer.send_headers(1 + 2 * n, &get("/burst"), true).await;
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let early = seen.load(Ordering::Relaxed);
+    assert!(
+        (1..=100).contains(&early),
+        "{early} streams sent to a backend that had not stated its limit",
+    );
+
+    // And the limit, once stated, starts the ones that were held back. Nothing
+    // ever finishes here, so nothing else would.
+    speak.notify_one();
+    let all = async {
+        while seen.load(Ordering::Relaxed) < BURST {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    tokio::time::timeout(TIMEOUT, all)
+        .await
+        .expect("the queued requests go out when the limit arrives");
 }

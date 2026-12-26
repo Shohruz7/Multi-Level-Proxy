@@ -454,8 +454,11 @@ impl<IO: AsyncRead + AsyncWrite + Unpin + Send + 'static> UpstreamConnection<IO>
                 local_settings.max_header_list_size.map(|n| n as usize),
             ),
             hpack_enc: HpackEncoder::new(defaults.header_table_size as usize),
+            // Not unlimited until SETTINGS arrives, though §6.5.2 allows it: a
+            // burst onto a new connection all went out at once, and the backend
+            // refused whatever was over the limit it was about to state.
             streams: StreamTable::new(
-                u32::MAX,
+                crate::pool::ASSUMED_MAX_CONCURRENT as u32,
                 defaults.initial_window_size as i32,
                 local_settings.initial_window_size as i32,
             ),
@@ -1168,11 +1171,12 @@ impl<IO: AsyncRead + AsyncWrite + Unpin + Send + 'static> UpstreamConnection<IO>
                 // The backend's concurrency limit is one we obey. The pool reads
                 // it through the shared record so it knows when to open another
                 // connection instead of queueing behind this one.
-                if let Some(max) = self.peer_settings.max_concurrent_streams {
-                    self.streams.set_max_concurrent(max);
-                    if let Some(record) = &self.record {
-                        record.set_max_concurrent(max as usize);
-                    }
+                // Saying nothing means no limit (§6.5.2), which only now replaces
+                // the one assumed until the backend had spoken.
+                let max = self.peer_settings.max_concurrent_streams;
+                self.streams.set_max_concurrent(max.unwrap_or(u32::MAX));
+                if let (Some(max), Some(record)) = (max, &self.record) {
+                    record.set_max_concurrent(max as usize);
                 }
                 let delta = self.peer_settings.initial_window_size as i64 - previous_window as i64;
                 if delta != 0 {
@@ -1187,6 +1191,9 @@ impl<IO: AsyncRead + AsyncWrite + Unpin + Send + 'static> UpstreamConnection<IO>
                     params: Vec::new(),
                 })?;
                 self.summary.handshake_completed = true;
+                // Otherwise only a stream finishing would start what a raised
+                // limit has just made room for.
+                self.drain_pending()?;
             }
             Frame::Settings { ack: true, .. } => {}
             Frame::Ping { data, ack: false } => {
