@@ -220,6 +220,11 @@ jobs:
       - name: Assert the runtime invariants
         run: bench/regressions.sh
 
+      # The deployed run is paid for by the hour, so the rules that judge it are
+      # checked here first.
+      - name: Check the EC2 benchmark's decision rules
+        run: bench/ec2.py --self-test
+
   fuzz-build:
     name: fuzz targets build
     runs-on: ubuntu-latest

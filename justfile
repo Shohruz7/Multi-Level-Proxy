@@ -171,6 +171,11 @@ allocator:
 calibrate:
     bench/calibrate.sh
 
+# Measure the deployed stack from here, over SSM: a rate sweep, then alternating
+# proxy and direct runs. Needs AWS credentials and `cdk deploy -c bench=1`.
+ec2:
+    bench/ec2.py
+
 # Rapid Reset flood and a backend kill, each against a control run.
 attack:
     bench/attack.sh

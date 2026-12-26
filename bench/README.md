@@ -21,6 +21,7 @@ different ways.
 | `allocator.sh` | — | The ADR 0010 A/B, interleaved, inside the musl container where the claim lives. |
 | `calibrate.sh` | `calibrate` | Measures the abuse thresholds against legitimate traffic; fails under 10× headroom. |
 | `attack.sh` | `attack` | Rapid Reset and a backend kill, each against a control run. |
+| `ec2.py` | `ec2` | The deployed run: steps the offered rate to choose one, then alternates proxy and direct runs at it. Promotes `ec2.csv` and `ec2.txt`. |
 | `soak.sh` | `soak` | Five minutes with a backend dying every 30 s; fails if anything that must stay flat grew. |
 
 ### Week-8 target parameters (full run, on Graviton behind the NLB)
