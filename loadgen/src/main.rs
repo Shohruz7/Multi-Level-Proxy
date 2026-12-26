@@ -41,6 +41,7 @@
 //! ```text
 //! loadgen --url https://127.0.0.1:8443/ --rate 20000 --duration 30 --connections 50
 //! loadgen --url https://127.0.0.1:8443/ --closed-loop --streams 20 --duration 30
+//! loadgen --url http://127.0.0.1:8080/ --rate 20000    # h2c, straight to a backend
 //! ```
 //!
 //! `--closed-loop` runs the `h2load` shape instead, so the two methodologies can
@@ -244,20 +245,16 @@ fn parse_args() -> anyhow::Result<Config> {
 
 async fn run(config: Config) -> anyhow::Result<()> {
     let uri: http::Uri = config.url.parse().context("parsing --url")?;
-    let authority = uri
-        .authority()
-        .context("--url needs a host and port")?
-        .clone();
 
     let mut senders = Vec::with_capacity(config.connections);
     for _ in 0..config.connections {
-        senders.push(tls::connect(&authority).await?);
+        senders.push(tls::connect(&uri).await?);
     }
     let senders = Arc::new(senders);
     eprintln!(
         "loadgen: {} connections to {} — {}",
         config.connections,
-        authority,
+        config.url,
         match config.rate {
             Some(r) => format!("open loop at {r} req/s"),
             None => format!("closed loop, {} streams per connection", config.streams),
@@ -435,7 +432,9 @@ fn open_loop(
                 if intended >= deadline {
                     break 'schedule;
                 }
-                dispatched.fetch_add(1, Ordering::Relaxed);
+                if intended >= measure_from {
+                    dispatched.fetch_add(1, Ordering::Relaxed);
+                }
                 if queues[(n as usize) % queues.len()].send(intended).is_err() {
                     break 'schedule;
                 }
@@ -483,7 +482,9 @@ async fn closed_loop(
             workers.push(tokio::spawn(async move {
                 while Instant::now() < deadline {
                     let at = Instant::now();
-                    dispatched.fetch_add(1, Ordering::Relaxed);
+                    if at >= measure_from {
+                        dispatched.fetch_add(1, Ordering::Relaxed);
+                    }
                     let sample = one_request(sender.clone(), uri.clone(), at).await;
                     if at >= measure_from {
                         let _ = tx.send(sample);
@@ -633,6 +634,14 @@ fn report(config: &Config, samples: &mut [Sample], tally: &Tally, dispatched: u6
         "  completed {completed}, failed {failures}, dispatched {dispatched}, \
          achieved {achieved:.0} req/s",
     );
+    // Requests with no sample are the slowest ones, so a quiet drop here would
+    // make a bad run's tail look better than it was.
+    let unfinished = dispatched.saturating_sub(completed + failures);
+    if unfinished > 0 {
+        eprintln!(
+            "  WARNING: {unfinished} requests never finished and are missing from the latencies"
+        );
+    }
     if failures > 0 {
         eprintln!("  failures by what the client saw: {}", tally.breakdown());
     }
