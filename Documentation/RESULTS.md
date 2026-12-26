@@ -10,9 +10,9 @@ as important — the exact conditions each one was taken under.
 > the proxy and the backend all competing for the same CPUs. There is no NIC, no
 > network RTT, no load balancer, and no other tenant.
 >
-> **The deployment did not happen.** The AWS stack in [`infra/`](../infra/) is
+> **There is no deployed measurement.** The AWS stack in [`infra/`](../infra/) is
 > written, synthesizes, and is checked by template assertions on every push — and
-> it has never been deployed ([ADR 0022](../docs/adr/0022-infrastructure-as-code.md)).
+> its one deploy attempt was refused before any instance launched ([ADR 0022](../docs/adr/0022-infrastructure-as-code.md)).
 > Nothing here is a Graviton number or an NLB number.
 >
 > **What that costs, specifically.** Loopback flatters latency (no wire) and

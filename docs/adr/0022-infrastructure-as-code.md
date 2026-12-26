@@ -123,3 +123,22 @@ assertions had passed, each enough to stop the first deploy:
 
 `-c bench=1` was added for the measurement itself: one zone and one proxy, so no
 request crosses zones and every figure belongs to one instance.
+
+## Amendment (2026-12-26): the first attempt
+
+Deployed to `us-east-2` at commit `61ce205` and refused. CloudFormation created the
+network and both load balancers, then EC2 rejected the generator: "The specified
+instance type is not eligible for Free Tier." The account was on AWS's free plan,
+which allows only small types, and a `c7g` dry run had passed. The stack rolled
+back, was destroyed, and nothing billable was left. No instance ran, so there is
+still no measurement.
+
+What it did establish: the bootstrap, the registry stack, pushing images by commit
+and the teardown all work. What it found:
+
+- **The runbook's deploy command was wrong.** `cdk` passes an unqualified
+  `--parameters` to every stack it touches, and the registries take none. It has to
+  be `H2ProxyStack:ImageTag=...`.
+- **The pre-flight checks missed the account itself.** They covered quota and zones,
+  not the plan, nor an organization policy that denied EC2 in most regions. The
+  runbook now checks both first.

@@ -4,8 +4,8 @@ A CDK app describing the deployment from design-doc §9.1: an internet-facing
 **NLB passing TCP through** to an ASG of **Graviton** proxies, an internal NLB in
 front of the h2c backends, and a same-AZ load generator.
 
-**It has never been deployed.** There is no AWS account behind this project, and
-nothing here should be read as a report from one. What is checked, on every push,
+**It has never run.** One deploy was attempted, on 2026-12-26, and AWS refused the
+instances, so nothing here is a report from a working deployment. What is checked, on every push,
 is that the app synthesizes and that the resulting template still says what it
 must — see [docs/adr/0022](../docs/adr/0022-infrastructure-as-code.md) for why
 that trade was made and what it costs.
@@ -49,9 +49,10 @@ perfectly and be wrong:
 
 ## Deploying, and taking it down again
 
-Never run. What follows is a procedure, not a report — every step is derived
-from the stack rather than from experience, and the first real deploy should be
-expected to find something.
+Run once, as far as step 4, on 2026-12-26: steps 0 to 3 and 6 work as written,
+and AWS refused the instances because the account was on the free plan
+([ADR 0022](../docs/adr/0022-infrastructure-as-code.md)). Step 5 has still only
+been rehearsed, so expect the first complete run to find something.
 
 **Images before instances.** The registries are their own stack, so they can be
 filled before anything boots. Every host reports its boot to CloudFormation, so
@@ -73,8 +74,14 @@ REGISTRY="$ACCOUNT.dkr.ecr.$REGION.amazonaws.com"
 # Commit first: the tag is what ties a number to the code behind it.
 TAG=$(git rev-parse --short=12 HEAD)
 
-# Before paying for anything: the vCPU quota, and that the first zone (the one
-# bench mode uses) offers every type.
+# Before paying for anything. The plan must be PAID: a free plan refuses every
+# type this stack uses, and only at launch, because `run-instances --dry-run`
+# passes. An explicit deny from a service control policy on the calls after it
+# means the organization blocks this region; try another.
+aws freetier get-account-plan-state --region us-east-1 --query accountPlanType
+
+# The vCPU quota (bench mode needs 16), and that the first zone (the one bench
+# mode uses) offers every type.
 aws service-quotas get-service-quota --service-code ec2 \
   --quota-code L-1216C47A --query Quota.Value
 aws ec2 describe-instance-type-offerings --location-type availability-zone \
@@ -100,7 +107,7 @@ for pair in h2proxyd:Proxy backend:Backend loadgen:LoadGen; do
 done
 
 # 4. Everything else.
-npx cdk deploy H2ProxyStack -c bench=1 --parameters ImageTag="$TAG"
+npx cdk deploy H2ProxyStack -c bench=1 --parameters H2ProxyStack:ImageTag="$TAG"
 
 # 5. The measurement, about 20 minutes. It runs on the generator over SSM and
 #    writes bench/ec2.csv and bench/ec2.txt here. Read both before step 6.
