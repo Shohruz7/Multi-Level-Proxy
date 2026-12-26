@@ -546,6 +546,12 @@ and ack-gating was meant to close. **It is an open defect, not a tuning
 artefact, and no zero-failure claim should be made above 500 x 8 until it is
 understood.**
 
+> **Understood, 2026-12-26.** The failures come from the start of a run, which is
+> why they did not follow the load: whether one was counted depended on how much
+> of the opening burst outlived the warm-up. See
+> [Cold bursts](#cold-bursts-the-failures-a-warm-up-hides) for the causes and the
+> fix. The sweep above has not been re-run since.
+
 **The spread widens with the load, and the medians hide it.** At 500 x 2 the
 three repeats read 959 / 977 / 949 streams, inside 3%. At 500 x 120 they read
 30,702 / 24,904 / 21,691 - a 41% spread around the median quoted above. More
@@ -608,6 +614,48 @@ Resident memory is set by what the process is holding; a rate is set by how fast
 the cores are willing to run, and on this laptop that is a function of how long
 it has been running. Every rate in this file carries the thermal caveat recorded
 in the 2026-09-19 correction. The memory column does not.
+
+### Slow clients: what the bound is worth
+
+The table above counts open streams and multiplies by the body size. That
+overstates what is outstanding, because many of those streams were still waiting
+for a backend slot. Here the client adds up the `content-length` of each response
+it has started receiving, less what has arrived. 300 clients read 1 MiB each at
+256 KiB/s; medians of three alternating runs, ranges in brackets
+([`bench/slow-clients.csv`](../bench/slow-clients.csv), `bench/claims.py slow-clients`).
+
+| Windows (connection / stream) | Owed to clients at peak | Held in the bridge | Peak RSS | p50 time to finish |
+|---|---|---|---|---|
+| 1 MiB / 256 KiB, **as shipped** | 276 MB (210-290) | 1.8 MB (0.9-1.8) | **55 MiB** (54-58) | **49 s** (48-59) |
+| 1 MiB / 64 KiB | 245 MB (210-314) | 1.7 MB (1.0-1.9) | 57 MiB (52-57) | 4.9 s (4.5-5.1) |
+| 1 GiB / 4 MiB, never binds | 304 MB (293-314) | 156 MB (156-158) | **454 MiB** (453-459) | 4.5 s (4.5-4.5) |
+
+**The shipped setting is ten times slower here than it needs to be.** A 1 MiB
+connection window holds four full 256 KiB streams, so four slow readers per
+upstream connection block everyone sharing it. A 64 KiB stream window lets
+sixteen progress for the same memory. The default has not been changed: tuning
+pass 1 chose it for fast bulk transfers, and a change has to be measured there
+first. Deployments with slow clients should set `H2PROXYD_STREAM_WINDOW=65536`.
+
+### Cold bursts: the failures a warm-up hides
+
+Every other harness here discards a warm-up, and so discards what a proxy does in
+the moment demand arrives. `bench/claims.py` counts from the first request, with
+500 connections, five alternating runs against commit `aae412b`:
+
+| Load | Failed before | Failed after | Median req/s |
+|---|---|---|---|
+| Closed loop, 40 streams each | 66,080 of 615,877 | **597** of 539,773 | 22,219 → 22,016 |
+| Open loop, 40,000 req/s offered | 14,219 of 634,774 | **0** of 559,231 | 29,346 → 27,997 |
+
+The rates drift by more than those differences within either arm. The three causes
+are in the [ADR 0023 amendment](../docs/adr/0023-admission-by-settings.md).
+
+**The 2.2x in commit `1e90840` does not reproduce.** It reported failures falling
+from 7,540 to 3,376 over eight 500 x 40 runs. Repeating it with 3 s of warm-up and
+15 s measured gave 0 before and 627 after, all 627 in one run. After a warm-up,
+failures at this shape are too rare and too clustered for eight runs to support a
+ratio, so that figure should not be quoted.
 
 ## Tuning pass 1 — flow-control windows
 

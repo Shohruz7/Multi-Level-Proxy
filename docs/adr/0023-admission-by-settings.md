@@ -266,6 +266,34 @@ refusal.
   again a statement about what the proxy will *admit* rather than what it will
   queue.
 
+## Amendment (2026-12-26): the first 200 milliseconds
+
+The loop learns capacity by exceeding it, so it had nothing to say about a burst
+that arrives before its first sample. Counting from the first request instead of
+after a warm-up, 500 clients opening 40 requests each saw a median of 14,259
+failures a run. Three causes, each fixed and each pinned by a test:
+
+- **We enforced a lower limit too early.** A client's SETTINGS ack can overtake
+  requests it had already counted under the old limit; the `h2` crate writes them
+  in that order. Reductions are now enforced `REDUCTION_GRACE` (1 s) after the
+  ack.
+- **We ignored the backend's limit until it was stated.** A new upstream
+  connection treated "no SETTINGS yet" as "no limit" and sent the whole burst, and
+  the backend refused what was over. It now opens at most 100 streams until the
+  SETTINGS arrive, which is what the pool already assumed.
+- **We invited more than the pool can hold.** The admitted total is now capped at
+  `backends x connections x max_pending`. This is the queue bound, not the slot
+  count rejected above, so it does not idle the upstream. Idle connections are
+  woken to pass a change on, since theirs is the next burst.
+
+Five alternating runs each, on one laptop ([`bench/overload.csv`](../../bench/overload.csv)):
+**66,080 failures before, 597 after**, at the same delivered rate. What remains is
+503s, not refusals: queue depth is published by the upstream task, so a burst can
+still overrun a queue whose depth has not been published yet.
+
+This closes the third hole below at 500 connections: the ceiling is now 16,384
+streams rather than 128,000. `MIN_ADMIT` still defeats it past 8,192 connections.
+
 ## Known holes (2026-09-19)
 
 Recorded here rather than left to be rediscovered. None of these is load-bearing

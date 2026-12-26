@@ -22,6 +22,7 @@ different ways.
 | `calibrate.sh` | `calibrate` | Measures the abuse thresholds against legitimate traffic; fails under 10× headroom. |
 | `attack.sh` | `attack` | Rapid Reset and a backend kill, each against a control run. |
 | `ec2.py` | `ec2` | The deployed run: steps the offered rate to choose one, then alternates proxy and direct runs at it. Promotes `ec2.csv` and `ec2.txt`. |
+| `claims.py` | `claims` | Failures in a cold burst against an earlier commit, closed and open loop, and what the proxy holds for clients that read slowly. Promotes `overload.csv`, `overload-open.csv` and `slow-clients.csv`. |
 | `soak.sh` | `soak` | Five minutes with a backend dying every 30 s; fails if anything that must stay flat grew. |
 
 ### Week-8 target parameters (full run, on Graviton behind the NLB)

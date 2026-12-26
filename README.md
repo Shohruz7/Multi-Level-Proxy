@@ -293,12 +293,33 @@ of a connection and the cost of a stream separate rather than average. From
 [`bench/memory.csv`](bench/memory.csv) and
 [`bench/memory-64k.csv`](bench/memory-64k.csv).
 
-There is an **open defect** behind these numbers, written up in
-[RESULTS.md](Documentation/RESULTS.md): above 500 x 8, a small fraction of runs
-return client-visible stream refusals, and the rate does not rise with load —
-500 x 40 has failed twice while 500 x 200 has never failed. Until that is
-understood, the zero-failure claim here is made only for the 64 KiB sweep and
-for shapes at or below 500 x 8.
+### Slow clients
+
+What backpressure is for: 300 clients each reading a 1 MiB response at 256 KiB/s,
+with about 275 MB promised and not yet delivered at the peak.
+
+| | Held in the bridge | Process memory | Failed |
+|---|---|---|---|
+| As shipped | **1.8 MB** | **55 MiB** | 0 |
+| Flow-control windows too large to bind | 156 MB | 454 MiB | 0 |
+
+Medians of three alternating runs ([`bench/slow-clients.csv`](bench/slow-clients.csv)).
+
+### Cold bursts
+
+Traffic that exceeds capacity before the admission loop has taken a sample.
+Requests failed at the client, before and after the fix, over five alternating
+runs each:
+
+| 500 connections | Before | After |
+|---|---|---|
+| 40,000 req/s offered, open loop | 14,219 | **0** |
+| 40 requests each at once, closed loop | 66,080 | **597** |
+
+The open-loop generator reproduces it, and the causes are in
+[ADR 0023](docs/adr/0023-admission-by-settings.md)
+([`bench/overload-open.csv`](bench/overload-open.csv),
+[`bench/overload.csv`](bench/overload.csv)).
 
 ### Resilience, measured
 

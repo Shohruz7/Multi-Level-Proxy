@@ -176,6 +176,13 @@ calibrate:
 ec2:
     bench/ec2.py
 
+# Cold-burst failures against an earlier commit, and memory held for slow
+# readers. About ten minutes; run one with `bench/claims.py <name>`.
+claims:
+    bench/claims.py overload
+    bench/claims.py overload-open
+    bench/claims.py slow-clients
+
 # Rapid Reset flood and a backend kill, each against a control run.
 attack:
     bench/attack.sh
