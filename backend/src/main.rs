@@ -42,6 +42,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 
     loop {
         let (stream, _peer) = listener.accept().await?;
+        // A backend that batches small frames would slow the no-proxy baseline.
+        let _ = stream.set_nodelay(true);
         let body = body.clone();
 
         let mut builder = hyper::server::conn::http2::Builder::new(TokioExecutor::new());

@@ -164,6 +164,10 @@ async fn main() -> anyhow::Result<()> {
                     }
                 };
 
+                // Nagle would hold a small frame until the client acknowledged the
+                // one before it; the upstream leg already opts out (pool.rs).
+                let _ = stream.set_nodelay(true);
+
                 let acceptor = acceptor.clone();
                 let shutdown = shutdown_tx.subscribe();
                 let proxy = proxy.clone();
