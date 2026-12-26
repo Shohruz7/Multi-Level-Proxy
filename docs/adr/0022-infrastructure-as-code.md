@@ -97,8 +97,8 @@ front of an ALB would be a bug.
   credentials. The stack cannot rot silently.
 - Every claim about the deployment is a claim about a *template*. Nothing in this
   repository may say the stack was deployed, because it was not.
-- If an account appears later, the remaining work is `cdk bootstrap`, two
-  `docker push`es, and `cdk deploy` — plus the re-calibration of the guard
+- If an account appears later, the remaining work is the runbook in
+  [infra/README.md](../../infra/README.md) — plus the re-calibration of the guard
   thresholds against real traffic, which was always going to be a deployed step.
 - The launch-template feature flag matters more than it looks: without
   `@aws-cdk/aws-autoscaling:generateLaunchTemplateInsteadOfLaunchConfig`, the ASGs
@@ -106,3 +106,20 @@ front of an ALB would be a bug.
   accounts in 2023. The tests read `cdk.json` for exactly this reason — a bare
   `new App()` in a test synthesizes a different stack than `cdk deploy` would,
   and would have been asserting against one that cannot deploy.
+
+## Amendment (2026-12-26): what preparing a real deploy found
+
+Still not deployed. Getting ready to found three defects that synthesis and the
+assertions had passed, each enough to stop the first deploy:
+
+- **Nothing sent `cfn-signal`.** The groups waited for it, a test asserted that
+  they waited, and no script sent one: every deploy would have rolled back after
+  ten minutes. The bootstraps now signal from an EXIT trap, after the service
+  answers, and the test runs the trap instead of checking for the wait.
+- **Nothing waited for the network.** A host could boot before its subnet's
+  default route existed and fail on its first `dnf install`.
+- **The registries were in the stack that pulls from them.** They are now
+  `H2ProxyRegistryStack`, and images are named by commit rather than `latest`.
+
+`-c bench=1` was added for the measurement itself: one zone and one proxy, so no
+request crosses zones and every figure belongs to one instance.

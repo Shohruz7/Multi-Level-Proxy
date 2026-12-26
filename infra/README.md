@@ -41,6 +41,10 @@ perfectly and be wrong:
 | `LimitNOFILE` and the sysctls are present | The default fd limit. `h2proxyd`'s accept loop deliberately survives a transient accept failure, so nothing crashes to tell you — it just gets slow. |
 | `drain deadline < docker stop < TimeoutStopSec` | Backwards, every deploy SIGKILLs the in-flight streams the graceful drain (ADR 0018) exists to finish. Shows up as a handful of 5xx per rollout. |
 | `getent` resolves the upstreams | `H2PROXYD_UPSTREAMS` takes `SocketAddr`s, never names. A DNS name deploys cleanly and then fails to start. |
+| Every host sends `cfn-signal` for its own resource | A stack that waits for a signal nobody sends, and rolls back every deploy after ten minutes. |
+| Instances depend on the VPC's routes | A host that boots before it can reach the package mirrors, and fails. |
+| `ImageTag` has no default; registries are a separate stack | Numbers nobody can trace to a commit; instances booting against empty registries. |
+| `bench=1` is one zone and one proxy | An inter-AZ hop in the tail, or a figure that belongs to two proxies. |
 | No security group opens 22 or `0.0.0.0/0` | An SSH port nobody needs (access is over SSM), or a world-readable `/metrics` publishing every request rate and backend verdict in the project. |
 
 ## Deploying, and taking it down again
@@ -49,63 +53,73 @@ Never run. What follows is a procedure, not a report — every step is derived
 from the stack rather than from experience, and the first real deploy should be
 expected to find something.
 
-**Order matters, and the first-deploy ordering is awkward on purpose.** The ECR
-repositories are created by the same stack whose instances pull from them, so
-there is no ordering in which the images already exist. The ASGs now carry a
-`CreationPolicy`, which means a first deploy with empty repositories will *fail*
-rather than silently bring up instances that never start — so push first.
+**Images before instances.** The registries are their own stack, so they can be
+filled before anything boots. Every host reports its boot to CloudFormation, so
+a missing image fails the deploy within minutes instead of leaving instances
+that never start.
+
+`-c bench=1` deploys the measurement layout: one zone, one proxy, two backends
+and the generator, 16 vCPUs in all. Leave it off for the two-zone layout (20
+vCPUs). Pass the same flag to every `cdk` command in a session.
 
 ```sh
 # 0. Credentials, once. Never paste keys into a chat, including with an agent.
-aws configure sso          # or aws configure
+aws login                  # or aws configure sso
+cd infra && npm ci && npm run build
 
-# 1. Bootstrap the account/region for CDK.
-cdk bootstrap
-
-# 2. Create only the registries, so there is somewhere to push to.
-cdk deploy --exclusively -e H2ProxyStack   # see the note below if this fails
-
-# 3. Build and push all three images, linux/arm64, from the repo root.
-#    One Dockerfile builds all three: the deploy must not mix libc or toolchain.
 REGION=$(aws configure get region)
 ACCOUNT=$(aws sts get-caller-identity --query Account --output text)
 REGISTRY="$ACCOUNT.dkr.ecr.$REGION.amazonaws.com"
+# Commit first: the tag is what ties a number to the code behind it.
+TAG=$(git rev-parse --short=12 HEAD)
+
+# Before paying for anything: the vCPU quota, and that the first zone (the one
+# bench mode uses) offers every type.
+aws service-quotas get-service-quota --service-code ec2 \
+  --quota-code L-1216C47A --query Quota.Value
+aws ec2 describe-instance-type-offerings --location-type availability-zone \
+  --filters 'Name=instance-type,Values=c7g.large,c7g.xlarge,c7g.2xlarge' \
+  --query 'InstanceTypeOfferings[].[Location,InstanceType]' --output text | sort
+
+# 1. Bootstrap the account/region for CDK.
+npx cdk bootstrap "aws://$ACCOUNT/$REGION"
+
+# 2. The registries.
+npx cdk deploy H2ProxyRegistryStack -c bench=1
+
+# 3. Build and push all three images. One Dockerfile builds all three: the
+#    deploy must not mix libc or toolchain.
 aws ecr get-login-password --region "$REGION" \
   | docker login --username AWS --password-stdin "$REGISTRY"
-
-for pkg in h2proxyd backend loadgen; do
-  case "$pkg" in
-    h2proxyd) repo=h2proxystack-proxyimage ;;   # use the stack's actual output
-    backend)  repo=h2proxystack-backendimage ;;
-    loadgen)  repo=h2proxystack-loadgenimage ;;
-  esac
-  docker buildx build --platform linux/arm64 \
-    --build-arg PACKAGE="$pkg" \
-    -t "$REGISTRY/$repo:latest" --push ..
+for pair in h2proxyd:Proxy backend:Backend loadgen:LoadGen; do
+  uri=$(aws cloudformation describe-stacks --stack-name H2ProxyRegistryStack \
+    --query "Stacks[0].Outputs[?OutputKey=='${pair#*:}RepositoryUri'].OutputValue" \
+    --output text)
+  docker build --platform linux/arm64 --build-arg PACKAGE="${pair%%:*}" \
+    -t "$uri:$TAG" .. && docker push "$uri:$TAG"
 done
 
-# 4. Deploy for real.
-cdk deploy
+# 4. Everything else.
+npx cdk deploy H2ProxyStack -c bench=1 --parameters ImageTag="$TAG"
 
-# 5. Drive the load from inside the VPC, over SSM.
+# 5. The measurement, about 20 minutes. It runs on the generator over SSM and
+#    writes bench/ec2.csv and bench/ec2.txt here. Read both before step 6.
+../bench/ec2.py
+
+#    For anything by hand (needs the Session Manager plugin):
 aws ssm start-session --target "$(aws cloudformation describe-stacks \
   --stack-name H2ProxyStack --query \
   "Stacks[0].Outputs[?OutputKey=='LoadGenInstanceId'].OutputValue" --output text)"
 
 # 6. **Tear it down.** See the cost note below for why this is a numbered step.
-cdk destroy
+npx cdk destroy --all -c bench=1
 ```
-
-If step 2 is awkward in practice — CDK has no clean "this resource only" mode
-for a single stack — the alternative is to deploy with the ASG capacities at
-zero, push, then raise them. Either way the invariant is the same: **images
-before instances**.
 
 ### Running the measurement
 
 On the generator, `loadgen` is on `PATH` as a wrapper around its container, so
 the recipes in [../bench/README.md](../bench/README.md) read the same here as on
-a laptop. Two things are specific to this rig:
+a laptop. Four things are specific to this rig:
 
 * **Pin the AZ-local NLB address.** Cross-zone is off at the edge on purpose
   (§10.3), so resolving the DNS name round-robins across AZs and silently mixes
@@ -114,6 +128,14 @@ a laptop. Two things are specific to this rig:
 * **Quote the p99 from `loadgen`, never from h2load.** h2load is closed-loop and
   cannot measure a tail ([../bench/README.md](../bench/README.md)); it is on the
   box for peak-throughput runs, which is what it is good at.
+
+* **Measure the backends without the proxy too:** `loadgen --url
+  http://<BackendDns>:8080/` takes the same internal NLB the proxy uses. That
+  path has no TLS, so the difference between the two is the proxy *and* TLS
+  termination, and has to be quoted that way.
+* **Bench mode cannot show failover.** The proxy sees one upstream, the NLB's
+  only address. For a backend-kill run, set `H2PROXYD_UPSTREAMS` to the two
+  backend instances instead.
 
 Then **re-calibrate the abuse-guard thresholds**. The proxy ships with
 `H2PROXYD_GUARD_OBSERVE_ONLY=1` because the committed thresholds were measured
@@ -139,8 +161,8 @@ saturation is plausibly $20–30, almost none of it the compute.
 **What keeps billing if you walk away:** the NAT gateway (~$32/month at zero
 traffic), two NLBs (~$32/month), five instances (~$590/month), their EBS
 volumes, and any idle public IPv4 addresses. Note that scaling the ASGs to zero
-by hand does **not** work — `minCapacity: 2` puts them back. `cdk destroy` is
-the off switch, and the ECR repositories are `emptyOnDelete` so they go too.
+by hand does **not** work — `minCapacity: 2` puts them back. `cdk destroy --all`
+is the off switch, and the ECR repositories are `emptyOnDelete` so they go too.
 
 A note on the NAT gateway, since it is the largest idle line item and the
 obvious thing to remove: replacing it with VPC endpoints needs five interface
@@ -155,6 +177,7 @@ failure mode. For one that stays up, it is. It is left as NAT deliberately.
 ```
 bin/h2proxy.ts        app entry — no `env`, deliberately
 lib/h2proxy-stack.ts  the topology
+lib/registry-stack.ts the image registries, deployed first
 lib/user-data.ts      host bootstrap: sysctls, fd limits, systemd units
 test/stack.test.ts    the template assertions above
 ```

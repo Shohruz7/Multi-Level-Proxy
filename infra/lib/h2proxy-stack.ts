@@ -1,7 +1,9 @@
 import {
+  CfnElement,
   CfnOutput,
+  CfnParameter,
   Duration,
-  RemovalPolicy,
+  Lazy,
   Stack,
   StackProps,
   Tags,
@@ -11,8 +13,9 @@ import * as ec2 from 'aws-cdk-lib/aws-ec2';
 import * as ecr from 'aws-cdk-lib/aws-ecr';
 import * as elbv2 from 'aws-cdk-lib/aws-elasticloadbalancingv2';
 import * as iam from 'aws-cdk-lib/aws-iam';
-import { Construct } from 'constructs';
+import { Construct, IConstruct } from 'constructs';
 
+import { H2ProxyRegistryStack } from './registry-stack';
 import {
   backendUserData,
   loadGenUserData,
@@ -70,9 +73,41 @@ function edgeClientCidrs(scope: Construct): string[] {
     .filter(Boolean);
 }
 
+export interface H2ProxyStackProps extends StackProps {
+  registries: H2ProxyRegistryStack;
+}
+
 export class H2ProxyStack extends Stack {
-  constructor(scope: Construct, id: string, props?: StackProps) {
+  constructor(scope: Construct, id: string, props: H2ProxyStackProps) {
     super(scope, id, props);
+    const { registries } = props;
+
+    // `-c bench=1`: one proxy in one zone, so a measured request never crosses
+    // zones and every figure belongs to a single c7g.xlarge.
+    const bench = this.node.tryGetContext('bench') === '1';
+
+    // No default, so CloudFormation refuses a deploy that does not name its
+    // images, while synth still needs nothing. A commit rather than `latest`,
+    // because a measurement has to be traceable to the code that produced it.
+    const imageTag = new CfnParameter(this, 'ImageTag', {
+      description: 'Git commit the three images were built from and tagged with',
+      allowedPattern: '[0-9a-f]{7,40}',
+    });
+
+    /** What a host needs to pull its image and report how its boot went. */
+    const host = (repo: ecr.Repository, resource: () => IConstruct) => ({
+      registry: `${this.account}.dkr.ecr.${this.region}.amazonaws.com`,
+      image: `${repo.repositoryUri}:${imageTag.valueAsString}`,
+      signal: {
+        stack: this.stackName,
+        region: this.region,
+        // Lazy: the script is written before the resource it names exists.
+        resource: Lazy.string({
+          produce: () =>
+            this.getLogicalId(resource().node.defaultChild as CfnElement),
+        }),
+      },
+    });
 
     // ---------------------------------------------------------------- network
     //
@@ -83,7 +118,7 @@ export class H2ProxyStack extends Stack {
     // (docs/adr/0022). The same rule rules out `MachineImage.lookup`; the AL2023
     // helper below resolves through an SSM parameter at *deploy* time instead.
     const vpc = new ec2.Vpc(this, 'Vpc', {
-      maxAzs: 2,
+      maxAzs: bench ? 1 : 2,
       natGateways: 1,
       ipAddresses: ec2.IpAddresses.cidr('10.20.0.0/16'),
       subnetConfiguration: [
@@ -98,32 +133,6 @@ export class H2ProxyStack extends Stack {
 
     const machineImage = ec2.MachineImage.latestAmazonLinux2023({
       cpuType: ec2.AmazonLinuxCpuType.ARM_64,
-    });
-
-    // ------------------------------------------------------------- registries
-    const proxyRepo = new ecr.Repository(this, 'ProxyImage', {
-      imageScanOnPush: true,
-      removalPolicy: RemovalPolicy.DESTROY,
-      emptyOnDelete: true,
-    });
-    const backendRepo = new ecr.Repository(this, 'BackendImage', {
-      imageScanOnPush: true,
-      removalPolicy: RemovalPolicy.DESTROY,
-      emptyOnDelete: true,
-    });
-    // The generator ships as an image for the same reason the proxy does: the
-    // alternative is a Rust toolchain on the box and a `cargo build` whose
-    // output nobody can tie back to a commit.
-    //
-    // It has to ship at all because `h2load` cannot measure a tail — it is
-    // closed-loop, so a stall is measured once instead of in everything that
-    // queued behind it (bench/README.md). Installing only h2load here, as this
-    // stack did, meant the deployed rig could not produce the one number the
-    // project exists to report.
-    const loadGenRepo = new ecr.Repository(this, 'LoadGenImage', {
-      imageScanOnPush: true,
-      removalPolicy: RemovalPolicy.DESTROY,
-      emptyOnDelete: true,
     });
 
     // ------------------------------------------------------------------ roles
@@ -196,13 +205,13 @@ export class H2ProxyStack extends Stack {
     );
 
     // --------------------------------------------------------------- backends
-    const backendAsg = new autoscaling.AutoScalingGroup(this, 'Backends', {
+    const backendAsg: autoscaling.AutoScalingGroup = new autoscaling.AutoScalingGroup(this, 'Backends', {
       vpc,
       vpcSubnets: { subnetType: ec2.SubnetType.PRIVATE_WITH_EGRESS },
       instanceType: new ec2.InstanceType(BACKEND_INSTANCE),
       machineImage,
       securityGroup: backendSg,
-      role: instanceRole('Backend', backendRepo),
+      role: instanceRole('Backend', registries.backend),
       // No `desiredCapacity`: setting it makes every deploy reset the group to
       // that number, discarding whatever scaling had settled on. `minCapacity`
       // is the floor the group starts at.
@@ -228,8 +237,7 @@ export class H2ProxyStack extends Stack {
       }),
       userData: ec2.UserData.custom(
         backendUserData({
-          registry: `${this.account}.dkr.ecr.${this.region}.amazonaws.com`,
-          image: `${backendRepo.repositoryUri}:latest`,
+          ...host(registries.backend, () => backendAsg),
           bodySize: 1024,
         }),
       ),
@@ -257,15 +265,15 @@ export class H2ProxyStack extends Stack {
       });
 
     // ---------------------------------------------------------------- proxies
-    const proxyAsg = new autoscaling.AutoScalingGroup(this, 'Proxies', {
+    const proxyAsg: autoscaling.AutoScalingGroup = new autoscaling.AutoScalingGroup(this, 'Proxies', {
       vpc,
       vpcSubnets: { subnetType: ec2.SubnetType.PUBLIC },
       instanceType: new ec2.InstanceType(PROXY_INSTANCE),
       machineImage,
       securityGroup: proxySg,
-      role: instanceRole('Proxy', proxyRepo),
-      minCapacity: 2,
-      maxCapacity: 4,
+      role: instanceRole('Proxy', registries.proxy),
+      minCapacity: bench ? 1 : 2,
+      maxCapacity: bench ? 1 : 4,
       requireImdsv2: true,
       associatePublicIpAddress: true,
       // As on the backends: a bootstrap that dies must fail the deploy rather
@@ -280,8 +288,7 @@ export class H2ProxyStack extends Stack {
       }),
       userData: ec2.UserData.custom(
         proxyUserData({
-          registry: `${this.account}.dkr.ecr.${this.region}.amazonaws.com`,
-          image: `${proxyRepo.repositoryUri}:latest`,
+          ...host(registries.proxy, () => proxyAsg),
           backendDns: backendNlb.loadBalancerDnsName,
           // The thresholds `just calibrate` measured on legitimate laptop
           // traffic, passed as the environment variables they already are. They
@@ -289,7 +296,6 @@ export class H2ProxyStack extends Stack {
           // run is the first sight of real traffic shape, and re-calibrating
           // against it is a documented step, not an afterthought.
           guardEnv: {
-            H2PROXYD_MAX_UPSTREAM_CONNS: '16',
             // Observe-only for the first run. A guard that trips on real
             // traffic before anyone has looked at real traffic turns a
             // mitigation into the outage it was meant to prevent.
@@ -350,21 +356,27 @@ export class H2ProxyStack extends Stack {
     // In the VPC, in the same AZ as the first proxy subnet (§10.3): a generator
     // outside the VPC would measure the internet, and one in the other AZ would
     // measure the inter-AZ hop.
-    const loadGen = new ec2.Instance(this, 'LoadGen', {
+    const loadGen: ec2.Instance = new ec2.Instance(this, 'LoadGen', {
       vpc,
       vpcSubnets: { subnets: [vpc.publicSubnets[0]] },
       instanceType: new ec2.InstanceType(LOADGEN_INSTANCE),
       machineImage,
       securityGroup: loadGenSg,
-      role: instanceRole('LoadGen', loadGenRepo),
+      role: instanceRole('LoadGen', registries.loadGen),
       requireImdsv2: true,
+      // Same reason as the groups: a generator that never pulled its image
+      // should fail the deploy, not the measurement.
+      resourceSignalTimeout: Duration.minutes(10),
       userData: ec2.UserData.custom(
-        loadGenUserData({
-          registry: `${this.account}.dkr.ecr.${this.region}.amazonaws.com`,
-          image: `${loadGenRepo.repositoryUri}:latest`,
-        }),
+        loadGenUserData(host(registries.loadGen, () => loadGen)),
       ),
     });
+
+    // Every bootstrap starts by downloading packages, and CDK does not make an
+    // instance wait for its subnet's route to the internet.
+    for (const instances of [backendAsg, proxyAsg, loadGen]) {
+      instances.node.addDependency(vpc);
+    }
 
     Tags.of(this).add('project', 'h2proxy');
 
@@ -373,19 +385,11 @@ export class H2ProxyStack extends Stack {
       value: nlb.loadBalancerDnsName,
       description: 'NLB DNS name — the h2load target, port 443',
     });
-    new CfnOutput(this, 'ProxyRepositoryUri', {
-      value: proxyRepo.repositoryUri,
-      description: 'Push the aarch64 image here before scaling the ASG up',
-    });
-    new CfnOutput(this, 'BackendRepositoryUri', {
-      value: backendRepo.repositoryUri,
-      description: 'Push the backend image here (linux/arm64)',
-    });
-    new CfnOutput(this, 'LoadGenRepositoryUri', {
-      value: loadGenRepo.repositoryUri,
+    new CfnOutput(this, 'BackendDns', {
+      value: backendNlb.loadBalancerDnsName,
       description:
-        'Push the loadgen image here (linux/arm64). Without it the generator ' +
-        'has only h2load, which cannot measure a tail.',
+        'Internal NLB: loadgen --url http://<this>:8080/ measures the backends ' +
+        'without the proxy, over the same path the proxy uses',
     });
     new CfnOutput(this, 'LoadGenInstanceId', {
       value: loadGen.instanceId,

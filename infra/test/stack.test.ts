@@ -11,7 +11,7 @@
  * a property nothing would ever get wrong is a test that can only ever pass.
  */
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { describe, it } from 'node:test';
@@ -20,6 +20,7 @@ import { App } from 'aws-cdk-lib';
 import { Match, Template } from 'aws-cdk-lib/assertions';
 
 import { H2ProxyStack } from '../lib/h2proxy-stack';
+import { H2ProxyRegistryStack } from '../lib/registry-stack';
 
 /**
  * Synthesize under the *same* context the CLI uses.
@@ -31,16 +32,21 @@ import { H2ProxyStack } from '../lib/h2proxy-stack';
  * launch *configurations*, which AWS stopped offering to new accounts in 2023.
  * The tests would have been asserting against a stack that cannot deploy.
  */
-function synth(): { template: Template; assembly: ReturnType<App['synth']> } {
+function synth(extraContext: Record<string, string> = {}) {
   const { context } = JSON.parse(
     readFileSync(join(__dirname, '..', '..', 'cdk.json'), 'utf8'),
   ) as { context: Record<string, unknown> };
-  const app = new App({ context });
-  const stack = new H2ProxyStack(app, 'TestStack');
-  return { template: Template.fromStack(stack), assembly: app.synth() };
+  const app = new App({ context: { ...context, ...extraContext } });
+  const registries = new H2ProxyRegistryStack(app, 'TestRegistries');
+  const stack = new H2ProxyStack(app, 'TestStack', { registries });
+  return {
+    template: Template.fromStack(stack),
+    registry: Template.fromStack(registries),
+    assembly: app.synth(),
+  };
 }
 
-const { template, assembly } = synth();
+const { template, registry, assembly } = synth();
 
 /**
  * Flatten a CloudFormation string expression back into text.
@@ -309,6 +315,56 @@ describe('failing loudly', () => {
     }
   });
 
+  it('has every host signal its own resource, on success and on failure', () => {
+    // The test above passed for months while nothing sent a signal, which would
+    // have rolled back every deploy after ten minutes. So this runs the script:
+    // the EXIT trap is set, then the shell exits, and what reaches cfn-signal
+    // is what CloudFormation would have been told.
+    const waiting = Object.entries({
+      ...template.findResources('AWS::AutoScaling::AutoScalingGroup'),
+      ...template.findResources('AWS::EC2::Instance'),
+    });
+    assert.equal(waiting.length, 3, 'proxies, backends and generator');
+    for (const [id, res] of waiting) {
+      assert.ok(res.CreationPolicy?.ResourceSignal, `${id} must wait`);
+      const prefix = ['Backends', 'Proxies', 'LoadGen'].find((p) =>
+        id.startsWith(p),
+      )!;
+      const trap = userDataOf(prefix).match(/^trap .* EXIT$/m);
+      assert.ok(trap, `${id} must set the signal trap`);
+      for (const status of [0, 7]) {
+        const result: { stdout: string } = spawnSync(
+          'bash',
+          [
+            '-c',
+            `signal() { printf '%s ' "$@"; }\n${trap[0].replace('/opt/aws/bin/cfn-signal', 'signal').replace('<token>', 'region')}\nexit ${status}`,
+          ],
+          { encoding: 'utf8' },
+        );
+        assert.equal(
+          result.stdout.trim(),
+          `-e ${status} --stack TestStack --resource ${id} --region region`,
+        );
+      }
+    }
+  });
+
+  it('boots nothing before its subnet can reach the internet', () => {
+    // The first thing every bootstrap does is download packages.
+    const routes = Object.keys(
+      template.findResources('AWS::EC2::Route'),
+    );
+    assert.ok(routes.length > 0);
+    for (const [id, res] of Object.entries({
+      ...template.findResources('AWS::AutoScaling::AutoScalingGroup'),
+      ...template.findResources('AWS::EC2::Instance'),
+    })) {
+      for (const route of routes) {
+        assert.ok(res.DependsOn?.includes(route), `${id} must wait for ${route}`);
+      }
+    }
+  });
+
   it('lets the load balancer, not just EC2, decide an instance is healthy', () => {
     // EC2 status checks say the virtual machine is alive. They say nothing about
     // whether the container inside it ever started, which is the failure that
@@ -345,7 +401,7 @@ describe('the load generator', () => {
   it('can pull the image it is told to run', () => {
     // The role used to carry SSM only, so the generator could be handed an image
     // reference it had no permission to fetch.
-    template.resourceCountIs('AWS::ECR::Repository', 3);
+    registry.resourceCountIs('AWS::ECR::Repository', 3);
     const policies = template.findResources('AWS::IAM::Policy');
     const pulls = Object.values(policies).filter((p) =>
       JSON.stringify(p.Properties.PolicyDocument).includes(
@@ -357,6 +413,46 @@ describe('the load generator', () => {
       3,
       'proxy, backend and generator each need pull on their own repository',
     );
+    const pullable = pulls.map((p) =>
+      p.Properties.PolicyDocument.Statement.map(
+        (s: { Resource: unknown }) => JSON.stringify(s.Resource),
+      )
+        .filter((resource: string) => resource !== '"*"')
+        .join(),
+    );
+    assert.equal(new Set(pullable).size, 3, 'and on nobody else\'s');
+  });
+});
+
+describe('the images', () => {
+  it('cannot be deployed without naming the commit they came from', () => {
+    const parameter = template.findParameters('ImageTag').ImageTag;
+    assert.equal(parameter.Default, undefined, 'a default would hide a missing tag');
+    assert.doesNotMatch('latest', new RegExp(`^${parameter.AllowedPattern}$`));
+  });
+
+  it('do not share a stack with the instances that pull them', () => {
+    // Together there is no moment at which to push: the instances boot, and
+    // fail, in the same deploy that creates the empty registries.
+    template.resourceCountIs('AWS::ECR::Repository', 0);
+  });
+});
+
+describe('benchmark mode', () => {
+  const bench = synth({ bench: '1' }).template;
+  const groupSizes = (t: Template) =>
+    Object.entries(t.findResources('AWS::AutoScaling::AutoScalingGroup'))
+      .map(([id, res]) => `${id.slice(0, 7)} ${res.Properties.MinSize}`)
+      .sort();
+
+  it('keeps every hop in one zone, with one proxy to attribute numbers to', () => {
+    bench.resourceCountIs('AWS::EC2::Subnet', 2);
+    assert.deepEqual(groupSizes(bench), ['Backend 2', 'Proxies 1']);
+  });
+
+  it('leaves the default deployment on two zones and two proxies', () => {
+    template.resourceCountIs('AWS::EC2::Subnet', 4);
+    assert.deepEqual(groupSizes(template), ['Backend 2', 'Proxies 2']);
   });
 });
 

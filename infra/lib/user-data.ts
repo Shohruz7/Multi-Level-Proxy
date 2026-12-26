@@ -33,15 +33,32 @@ net.ipv4.tcp_wmem = 4096 131072 16777216
 /** Highest fd count a single process may hold. */
 export const NOFILE = 1048576;
 
+/** What every bootstrap needs from the stack. */
+export interface HostOptions {
+  registry: string;
+  image: string;
+  /** Where to report success or failure: the resource CloudFormation waits on. */
+  signal: { stack: string; region: string; resource: string };
+}
+
 /**
- * Common prologue: kernel tuning, Docker, and an ECR login.
+ * Common prologue: the CloudFormation signal, kernel tuning, Docker, and an ECR
+ * login.
+ *
+ * The signal is an EXIT trap set before anything can fail, so it carries the
+ * script's real exit status: a broken boot rolls the deploy back in seconds
+ * instead of when the timeout runs out.
  *
  * `docker login` is done with the instance role rather than a stored
  * credential, which is why the role carries `ecr:GetAuthorizationToken`.
  */
-function prologue(registry: string, image: string): string {
+function prologue({ registry, image, signal }: HostOptions): string {
   return `#!/bin/bash
 set -euxo pipefail
+
+trap 'rc=$?; /opt/aws/bin/cfn-signal -e "$rc" --stack ${signal.stack} --resource ${signal.resource} --region ${signal.region}' EXIT
+# On the AL2023 AMI already; named here so the trap does not rely on that.
+dnf install -y aws-cfn-bootstrap
 
 cat >/etc/sysctl.d/99-h2proxy.conf <<'SYSCTL'
 ${SYSCTLS}
@@ -54,6 +71,23 @@ systemctl enable --now docker
 REGION=$(curl -sf -H "X-aws-ec2-metadata-token: $(curl -sf -X PUT http://169.254.169.254/latest/api/token -H 'X-aws-ec2-metadata-token-ttl-seconds: 60')" http://169.254.169.254/latest/meta-data/placement/region)
 aws ecr get-login-password --region "$REGION" | docker login --username AWS --password-stdin ${registry}
 docker pull ${image}
+`;
+}
+
+/**
+ * Hold the script, and so the success signal, until the service answers.
+ *
+ * `systemctl enable --now` returns once `docker run` has been started, which
+ * says nothing about whether the container stayed up.
+ */
+function waitUntil(probe: string): string {
+  return `
+for attempt in $(seq 1 60); do
+  if ${probe}; then exit 0; fi
+  sleep 2
+done
+echo 'the service never answered' >&2
+exit 1
 `;
 }
 
@@ -124,18 +158,15 @@ systemctl enable --now ${name}
  * one stable address per subnet for its lifetime. The same line in front of an
  * ALB would be a bug, because ALB addresses change underneath you.
  */
-export function proxyUserData(opts: {
-  registry: string;
-  image: string;
-  backendDns: string;
-  guardEnv: Record<string, string>;
-}): string {
+export function proxyUserData(
+  opts: HostOptions & { backendDns: string; guardEnv: Record<string, string> },
+): string {
   const resolve = `
 UPSTREAMS=$(getent ahostsv4 ${opts.backendDns} | awk '{print $1}' | sort -u | sed 's/$/:8080/' | paste -sd, -)
 test -n "$UPSTREAMS"
 `;
   return (
-    prologue(opts.registry, opts.image) +
+    prologue(opts) +
     unit(
       'h2proxyd',
       opts.image,
@@ -158,22 +189,22 @@ test -n "$UPSTREAMS"
         ...opts.guardEnv,
       },
       resolve,
-    )
+    ) +
+    waitUntil('curl -sf -o /dev/null http://127.0.0.1:9090/metrics')
   );
 }
 
 /** Backend bootstrap: the same hyper h2c server the local dev loop uses. */
-export function backendUserData(opts: {
-  registry: string;
-  image: string;
-  bodySize: number;
-}): string {
+export function backendUserData(
+  opts: HostOptions & { bodySize: number },
+): string {
   return (
-    prologue(opts.registry, opts.image) +
+    prologue(opts) +
     unit('backend', opts.image, {
       BACKEND_LISTEN: '0.0.0.0:8080',
       BACKEND_BODY_SIZE: String(opts.bodySize),
-    })
+    }) +
+    waitUntil('(exec 3<>/dev/tcp/127.0.0.1/8080) 2>/dev/null')
   );
 }
 
@@ -198,12 +229,9 @@ export function backendUserData(opts: {
  * with a download, and `loadgen` is put on PATH as a wrapper so that the
  * recipes in bench/README.md read the same here as they do on a laptop.
  */
-export function loadGenUserData(opts: {
-  registry: string;
-  image: string;
-}): string {
+export function loadGenUserData(opts: HostOptions): string {
   return (
-    prologue(opts.registry, opts.image) +
+    prologue(opts) +
     `
 # h2load ships in the nghttp2 package on Amazon Linux 2023.
 dnf install -y nghttp2

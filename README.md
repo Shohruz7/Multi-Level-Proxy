@@ -342,7 +342,7 @@ The AWS topology is defined as TypeScript CDK in [`infra/`](infra/): an
 internet-facing NLB passing TCP through to a Graviton auto-scaling group,
 backends behind an internal NLB, ECR repositories for the three images, and a
 same-AZ load generator sized above the proxy it drives. It is checked on every
-push by 19 template assertions that run with no AWS credentials, so a stack that
+push by 25 template assertions that run with no AWS credentials, so a stack that
 reaches for an account fails the build
 ([ADR 0022](docs/adr/0022-infrastructure-as-code.md)). One assertion executes the
 generated bootstrap script instead of matching it as text, which is how a shell
