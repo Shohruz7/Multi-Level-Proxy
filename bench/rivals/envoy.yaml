@@ -50,4 +50,4 @@ static_resources:
         cluster_name: h2c
         endpoints:
           - lb_endpoints:
-              - endpoint: { address: { socket_address: { address: @HOST@, port_value: @BPORT@ } } }
+@ENDPOINTS@

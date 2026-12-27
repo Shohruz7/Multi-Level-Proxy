@@ -7,7 +7,7 @@
 
 Every proxy runs in a container on the proxy host at the same time, each on its
 own port, and only the one under test gets traffic. All speak TLS 1.3 with one
-cipher to the client and h2c to the same backend, with a thread per core and no
+cipher to the client and h2c to the same two backends, with a thread per core and no
 access log. Their configurations are in bench/rivals/.
 
   steady   RATE req/s for SECONDS, PAIRS rounds in alternating order: latency,
@@ -16,8 +16,8 @@ access log. Their configurations are in bench/rivals/.
            less than 99% completes; ROUNDS rounds
   slow     300 clients each reading 1 MiB at 256 KiB/s: peak memory
   burst    500 clients opening 40 requests each at once: requests failed
-  kill     the last h2proxy build only, with both backends as its upstreams and
-           one of them killed twice under KILL_RATE req/s: requests failed
+  kill     the last h2proxy build only, with one backend killed twice under
+           KILL_RATE req/s: requests failed
 
 IMAGES names h2proxy builds to include, as name=image pairs.
 """
@@ -69,12 +69,12 @@ class Rig:
         self.ports = {n: FIRST_PORT + i for i, n in enumerate(self.names)}
         if LOCAL:
             self.proxy = self.generator = shell
-            self.host, self.backend = "127.0.0.1", "127.0.0.1:18080"
+            self.host = "127.0.0.1"
             self.loadgen = (f"docker run --rm --network host --cpuset-cpus 7-9 "
                             f"--ulimit nofile=20000 {os.environ['LOADGEN_IMAGE']}")
             self.cpus = "0-3"
             self.env = {"rehearsal": True}
-            self.pair = "127.0.0.1:18080,127.0.0.1:18081"
+            self.backends = ["127.0.0.1:18080", "127.0.0.1:18081"]
             self.kill = lambda: shell("docker kill cmp-backend; sleep 3; docker start cmp-backend")
         else:
             self.env = ec2.discover()
@@ -82,11 +82,11 @@ class Rig:
             self.proxy = lambda c: ec2.on_generator(instance, c)
             self.generator = lambda c: ec2.on_generator(self.env["generator"], c)
             self.host = self.env["proxy"].split("//")[1].split(":")[0]
-            name = self.env["direct"].split("//")[1].split(":")[0]
-            self.backend = self.proxy(f"getent ahostsv4 {name}")[0].split()[0] + ":8080"
             self.loadgen = "/usr/local/bin/loadgen"
-            first, second = self.env["backends"]
-            self.pair = f"{first['ip']}:8080,{second['ip']}:8080"
+            # Straight to both, not through the balancer: its one address would
+            # give a proxy with one connection half the backends of one with two.
+            self.backends = [f"{b['ip']}:8080" for b in self.env["backends"]]
+            first = self.env["backends"][0]
             # systemd brings it back, which is the other half of the test.
             self.kill = lambda: ec2.on_generator(first["id"], "docker kill backend")
             self.cpus = os.environ.get("PROXY_CPUS", "0-3")
@@ -99,18 +99,22 @@ class Rig:
             "-pkeyopt ec_paramgen_curve:P-256 -nodes -days 7 -subj /CN=h2compare "
             "-keyout key.pem -out cert.pem 2>/dev/null && cat cert.pem key.pem > both.pem "
             "&& chmod 644 *.pem")
-        host, port = self.backend.split(":")
+        pairs = [b.split(":") for b in self.backends]
+        servers = "\n".join(f"    server b{i} {b}" for i, b in enumerate(self.backends))
+        endpoints = "\n".join(
+            "              - endpoint: { address: { socket_address: "
+            f"{{ address: {host}, port_value: {port} }} }} }}" for host, port in pairs)
         for name, source in (("haproxy", "haproxy.cfg"), ("envoy", "envoy.yaml")):
             text = (HERE / "rivals" / source).read_text()
             for key, value in {"THREADS": self.threads, "PORT": self.ports[name], "DIR": DIR,
-                               "BACKEND": self.backend, "HOST": host, "BPORT": port}.items():
+                               "SERVERS": servers, "ENDPOINTS": endpoints}.items():
                 text = text.replace(f"@{key}@", str(value))
             packed = base64.b64encode(text.encode()).decode()
             self.proxy(f"echo {packed} | base64 -d > {DIR}/{source}")
         for name in self.names:
             self.start(name)
 
-    def start(self, name, upstreams=None):
+    def start(self, name):
         port = self.ports[name]
         flags, args = f"-v {DIR}:{DIR}:ro --user 0", ""
         if name == "haproxy":
@@ -122,7 +126,7 @@ class Rig:
             args = f"-c {DIR}/envoy.yaml --concurrency {self.threads} -l error"
         else:
             flags = (f"-e H2PROXYD_LISTEN=0.0.0.0:{port} -e H2PROXYD_METRICS=127.0.0.1:{port + 1000} "
-                     f"-e H2PROXYD_UPSTREAMS={upstreams or self.backend} -e RUST_LOG=warn "
+                     f"-e H2PROXYD_UPSTREAMS={','.join(self.backends)} -e RUST_LOG=warn "
                      f"-e H2PROXYD_GUARD_OBSERVE_ONLY=1")
         self.proxy(f"docker rm -f cmp-{name} >/dev/null 2>&1; docker run -d --name cmp-{name} "
                    f"--network host --cpuset-cpus {self.cpus} --ulimit nofile=65536 "
@@ -178,7 +182,7 @@ def main():
 
     def keep(phase, round_, name, row, **extra):
         rows.append({"phase": phase, "round": round_, "proxy": name, **row,
-                     "cpu_us_per_req": "", "rss_peak_mib": "", **extra})
+                     "cpu_us_per_req": "", "cores_busy": "", "rss_peak_mib": "", **extra})
         with (out / "runs.csv").open("w", newline="") as f:
             writer = csv.DictWriter(f, rows[0].keys())
             writer.writeheader()
@@ -205,9 +209,11 @@ def main():
             for r in range(ROUNDS):
                 for name in order(rig.names, r):
                     for step in STEPS:
+                        before = rig.process(name)[0]
                         row = rig.load(name, "--rate", step, "--connections", 50,
                                        "--duration", 8, "--warmup", 2)
-                        keep("ceiling", r, name, row)
+                        busy = (rig.process(name)[0] - before) / 10
+                        keep("ceiling", r, name, row, cores_busy=f"{busy:.2f}")
                         if not ec2.sustained(row):
                             break
         if "slow" in PHASES:
@@ -228,7 +234,7 @@ def main():
                         "--duration", 4, "--warmup", 0))
         if "kill" in PHASES:
             name = [n for n in rig.names if n not in ("haproxy", "envoy")][-1]
-            rig.start(name, rig.pair)
+            rig.start(name)
             timers = [threading.Timer(at, rig.kill) for at in (10, 30)]
             for timer in timers:
                 timer.start()
