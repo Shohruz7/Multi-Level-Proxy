@@ -678,6 +678,10 @@ bodies, client window 4 MiB, median MB/s of three runs in a Linux container:
 With 32 streams in parallel the three are within 10% of each other. Set
 `H2PROXYD_STREAM_WINDOW=65536` where slow clients matter more than single downloads.
 
+The other way out keeps downloads fast and pays in memory instead: with
+`H2PROXYD_CONN_WINDOW=4194304` the same clients finished in 17 s rather than 60 s, at
+68 MiB peak rather than 52 (one run each, in a Linux container).
+
 ### Cold bursts: the failures a warm-up hides
 
 Every other harness here discards a warm-up, and so discards what a proxy does in

@@ -223,7 +223,7 @@ jobs:
       # The deployed run is paid for by the hour, so the rules that judge it are
       # checked here first.
       - name: Check the EC2 benchmark's decision rules
-        run: bench/ec2.py --self-test
+        run: bench/ec2.py --self-test && bench/compare.py --self-test
 
   fuzz-build:
     name: fuzz targets build

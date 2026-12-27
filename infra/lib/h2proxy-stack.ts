@@ -182,6 +182,14 @@ export class H2ProxyStack extends Stack {
       ec2.Port.tcp(PORT.metrics),
       'NLB health check and Prometheus scrapes',
     );
+    if (bench) {
+      // bench/compare.py runs the other proxies beside this one, a port each.
+      proxySg.addIngressRule(
+        ec2.Peer.ipv4(vpc.vpcCidrBlock),
+        ec2.Port.tcpRange(8444, 8453),
+        'proxies under comparison, from inside the VPC only',
+      );
+    }
     // Opt-in only; see `edgeClientCidrs`. Each one is a real client address,
     // because with `preserveClientIp` that is what the instance sees.
     for (const cidr of edgeClientCidrs(this)) {

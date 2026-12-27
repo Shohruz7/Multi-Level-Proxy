@@ -1,0 +1,53 @@
+# Envoy as this comparison runs it. @THINGS@ are filled in by bench/compare.py.
+static_resources:
+  listeners:
+    - address: { socket_address: { address: 0.0.0.0, port_value: @PORT@ } }
+      filter_chains:
+        - transport_socket:
+            name: envoy.transport_sockets.tls
+            typed_config:
+              "@type": type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.DownstreamTlsContext
+              common_tls_context:
+                alpn_protocols: [h2]
+                tls_params: { tls_minimum_protocol_version: TLSv1_3 }
+                tls_certificates:
+                  - certificate_chain: { filename: @DIR@/cert.pem }
+                    private_key: { filename: @DIR@/key.pem }
+          filters:
+            - name: envoy.filters.network.http_connection_manager
+              typed_config:
+                "@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
+                stat_prefix: edge
+                codec_type: HTTP2
+                generate_request_id: false
+                http2_protocol_options: { max_concurrent_streams: 256 }
+                route_config:
+                  virtual_hosts:
+                    - name: all
+                      domains: ["*"]
+                      routes:
+                        - { match: { prefix: "/" }, route: { cluster: h2c, timeout: 0s } }
+                http_filters:
+                  - name: envoy.filters.http.router
+                    typed_config:
+                      "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router
+                      # Its per-request statistics cost CPU nobody here reads.
+                      dynamic_stats: false
+  clusters:
+    - name: h2c
+      type: STATIC
+      connect_timeout: 5s
+      # The defaults admit 1,024 requests and answer 503 past that, which would
+      # measure the setting instead of the proxy.
+      circuit_breakers:
+        thresholds: [{ max_connections: 1024, max_pending_requests: 100000, max_requests: 100000 }]
+      typed_extension_protocol_options:
+        envoy.extensions.upstreams.http.v3.HttpProtocolOptions:
+          "@type": type.googleapis.com/envoy.extensions.upstreams.http.v3.HttpProtocolOptions
+          explicit_http_config:
+            http2_protocol_options: { max_concurrent_streams: 200 }
+      load_assignment:
+        cluster_name: h2c
+        endpoints:
+          - lb_endpoints:
+              - endpoint: { address: { socket_address: { address: @HOST@, port_value: @BPORT@ } } }

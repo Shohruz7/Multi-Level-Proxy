@@ -450,6 +450,16 @@ describe('benchmark mode', () => {
     assert.deepEqual(groupSizes(bench), ['Backend 2', 'Proxies 1']);
   });
 
+  it('opens the comparison ports to the VPC, and only here', () => {
+    const rules = (t: Template) =>
+      Object.values(t.findResources('AWS::EC2::SecurityGroup'))
+        .flatMap((sg) => sg.Properties.SecurityGroupIngress ?? [])
+        .filter((r: { FromPort?: number }) => r.FromPort === 8444);
+    assert.equal(rules(bench).length, 1);
+    assert.notEqual(rules(bench)[0].CidrIp, '0.0.0.0/0');
+    assert.deepEqual(rules(template), []);
+  });
+
   it('leaves the default deployment on two zones and two proxies', () => {
     template.resourceCountIs('AWS::EC2::Subnet', 4);
     assert.deepEqual(groupSizes(template), ['Backend 2', 'Proxies 2']);

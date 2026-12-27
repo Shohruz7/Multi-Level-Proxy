@@ -96,6 +96,7 @@ def discover():
             "zone": i["Placement"]["AvailabilityZone"],
             "ami": i["ImageId"],
             "ip": i["PrivateIpAddress"],
+            "id": i["InstanceId"],
         }
         for r in found["Reservations"] for i in r["Instances"]
     ]
@@ -104,9 +105,12 @@ def discover():
         sys.exit("expected one proxy and one zone: deploy with -c bench=1")
     return {
         "generator": outputs["LoadGenInstanceId"],
+        "proxy_id": proxies[0]["id"],
         "proxy": f"https://{proxies[0]['ip']}:8443/",
         "direct": f"http://{outputs['BackendDns']}:8080/",
         "metrics": f"http://{proxies[0]['ip']}:9090/metrics",
+        "backends": [{"id": h["id"], "ip": h["ip"]} for h in hosts
+                     if h["name"] == f"{STACK}/Backends"],
         "commit": next(p["ParameterValue"] for p in stack["Parameters"]
                        if p["ParameterKey"] == "ImageTag"),
         "hosts": [{k: h[k] for k in ("name", "type", "zone", "ami")}
