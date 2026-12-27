@@ -240,6 +240,19 @@ impl UpstreamRecord {
         self.queued.load(Ordering::Relaxed)
     }
 
+    /// Requests waiting here, counting those leased since the depth was last
+    /// published. A burst arrives faster than the connection task can report on
+    /// it, and by the published figure alone it all looks welcome on the first
+    /// connection, which then sheds what its siblings had room for.
+    ///
+    /// For *choosing* a connection only. Refusing goes by [`Self::queued`]; see
+    /// [`Self::saturated`].
+    fn waiting(&self) -> usize {
+        let limit = self.max_concurrent.load(Ordering::Relaxed);
+        let leased = self.live.load(Ordering::Relaxed).saturating_sub(limit);
+        self.queued().max(leased)
+    }
+
     /// Whether this connection's queue has grown past the point where another
     /// connection would help.
     ///
@@ -262,7 +275,7 @@ impl UpstreamRecord {
     /// practice — so the pool stopped growing. Measured on the same soak: five
     /// upstream connections before, one after, and throughput fell with it.
     fn backed_up(&self) -> bool {
-        self.queued() >= self.max_concurrent.load(Ordering::Relaxed).max(1)
+        self.waiting() >= self.max_concurrent.load(Ordering::Relaxed).max(1)
     }
 
     /// Whether this connection is already holding every request it agreed to
@@ -521,7 +534,7 @@ impl Pool {
         let Some(record) = pool
             .conns
             .iter()
-            .min_by_key(|record| (record.queued(), record.live.load(Ordering::Relaxed)))
+            .min_by_key(|record| (record.waiting(), record.live.load(Ordering::Relaxed)))
         else {
             return Err(PoolError::Unreachable(*backend));
         };
@@ -762,6 +775,16 @@ mod tests {
             !record.usable(0, u64::MAX),
             "an exhausted connection must be replaced, not wrapped: ids are never reused",
         );
+    }
+
+    #[test]
+    fn a_burst_counts_against_a_connection_before_it_is_reported() {
+        let record = record();
+        record.set_max_concurrent(2);
+        let _burst: Vec<Lease> = (0..4).map(|_| record.lease(0)).collect();
+        assert_eq!(record.queued(), 0, "nothing has been published");
+        assert!(record.backed_up(), "two running and two waiting");
+        assert!(!record.saturated(1), "but only a published depth refuses");
     }
 
     #[test]

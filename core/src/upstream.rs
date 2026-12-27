@@ -1190,9 +1190,12 @@ impl<IO: AsyncRead + AsyncWrite + Unpin + Send + 'static> UpstreamConnection<IO>
                 // connection instead of queueing behind this one.
                 // Saying nothing means no limit (§6.5.2), which only now replaces
                 // the one assumed until the backend had spoken.
-                let max = self.peer_settings.max_concurrent_streams;
-                self.streams.set_max_concurrent(max.unwrap_or(u32::MAX));
-                if let (Some(max), Some(record)) = (max, &self.record) {
+                let max = self
+                    .peer_settings
+                    .max_concurrent_streams
+                    .unwrap_or(u32::MAX);
+                self.streams.set_max_concurrent(max);
+                if let Some(record) = &self.record {
                     record.set_max_concurrent(max as usize);
                 }
                 let delta = self.peer_settings.initial_window_size as i64 - previous_window as i64;
