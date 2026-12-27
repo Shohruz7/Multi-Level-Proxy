@@ -88,7 +88,12 @@ pub async fn connect(
         return handshake(socket, window).await;
     }
 
-    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    // One cipher, so that proxies being compared do the same work: left to choose,
+    // rustls picks AES-256 from the default offer and BoringSSL picks AES-128.
+    let mut provider = rustls::crypto::aws_lc_rs::default_provider();
+    provider.cipher_suites =
+        vec![rustls::crypto::aws_lc_rs::cipher_suite::TLS13_AES_128_GCM_SHA256];
+    let provider = Arc::new(provider);
     let mut config = rustls::ClientConfig::builder_with_provider(Arc::clone(&provider))
         .with_protocol_versions(&[&rustls::version::TLS13])
         .context("selecting TLS 1.3")?
