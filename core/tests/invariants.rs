@@ -623,12 +623,19 @@ async fn the_stream_peak_is_counted_at_the_open_and_never_decays() {
     // The independent second opinion. These count opposite ends of the same
     // request through different code paths, so a concurrency claim the two
     // disagree about is a claim neither of them supports on its own.
+    // Waited for, because the upstream open happens in another task, after the
+    // client's has been counted.
+    settles(|| {
+        let upstream = shared.stats.peak_upstream_streams();
+        (upstream < OPEN as usize).then(|| {
+            format!(
+                "client peak {peak} but upstream peak {upstream}; the two sides \
+                 of the same {OPEN} streams disagree",
+            )
+        })
+    })
+    .await;
     let upstream_peak = shared.stats.peak_upstream_streams();
-    assert!(
-        upstream_peak >= OPEN as usize,
-        "client peak {peak} but upstream peak {upstream_peak}; the two sides of \
-         the same {OPEN} streams disagree",
-    );
     // Every upstream stream belongs to a client stream, so client >= upstream
     // holds at every instant and therefore between the two maxima as well. It
     // is the one relationship between these gauges that is true by construction
