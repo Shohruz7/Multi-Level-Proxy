@@ -46,6 +46,13 @@ use std::collections::HashMap;
 use std::collections::VecDeque;
 use std::time::Duration;
 
+/// Requests in flight before a connection yields to gather more into one write.
+///
+/// Yielding is a trip through the scheduler, repaid only when something else was
+/// ready to send. Measured as proxy CPU per request: yielding always saved 6% at
+/// 40,000 req/s, writing half as often, and cost 23% at 10,000.
+const COALESCE_AT: usize = 4;
+
 /// How many client messages one pass of the connection loop may absorb
 /// before it goes back to the socket. See the drain in `tick`.
 const INBOX_BATCH: usize = 1024;
@@ -689,9 +696,19 @@ impl<IO: AsyncRead + AsyncWrite + Unpin + Send + 'static> UpstreamConnection<IO>
             // that add no octets at all, which would otherwise spin here
             // without ever tripping the byte bound.
             let mut taken = 1usize;
+            let mut yielded = self.routes.len() < COALESCE_AT;
             while taken < INBOX_BATCH && self.out.len() < MAX_WRITE_QUEUE {
                 let Ok(msg) = self.inbox.try_recv() else {
-                    break;
+                    if yielded {
+                        break;
+                    }
+                    // Every client connection feeds this one socket, and the
+                    // first request to arrive wakes us before the others that
+                    // are ready have been queued. Let them run once, so they
+                    // share a write instead of costing one each.
+                    yielded = true;
+                    tokio::task::yield_now().await;
+                    continue;
                 };
                 self.handle_message(msg)?;
                 taken += 1;
