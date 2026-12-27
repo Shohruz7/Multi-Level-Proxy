@@ -65,7 +65,10 @@ impl ServerCertVerifier for AcceptAny {
 
 /// Open one h2 connection, over TLS or in the clear as the URL's scheme says,
 /// and return its request sender.
-pub async fn connect(uri: &http::Uri) -> anyhow::Result<h2::client::SendRequest<bytes::Bytes>> {
+pub async fn connect(
+    uri: &http::Uri,
+    window: u32,
+) -> anyhow::Result<h2::client::SendRequest<bytes::Bytes>> {
     let host = uri.host().context("--url needs a host")?;
     let (tls, default_port) = match uri.scheme_str() {
         Some("https") => (true, 443),
@@ -82,7 +85,7 @@ pub async fn connect(uri: &http::Uri) -> anyhow::Result<h2::client::SendRequest<
     let _ = socket.set_nodelay(true);
 
     if !tls {
-        return handshake(socket).await;
+        return handshake(socket, window).await;
     }
 
     let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
@@ -102,7 +105,7 @@ pub async fn connect(uri: &http::Uri) -> anyhow::Result<h2::client::SendRequest<
         .connect(server_name, socket)
         .await
         .context("TLS handshake")?;
-    handshake(stream).await
+    handshake(stream, window).await
 }
 
 /// The h2 handshake, identical on both transports.
@@ -110,11 +113,16 @@ pub async fn connect(uri: &http::Uri) -> anyhow::Result<h2::client::SendRequest<
 /// The `h2` connection future is spawned and detached: it is the thing that
 /// actually drives frames on the socket, and without it every request would be
 /// created and none would ever be sent.
-async fn handshake<T>(io: T) -> anyhow::Result<h2::client::SendRequest<bytes::Bytes>>
+async fn handshake<T>(io: T, window: u32) -> anyhow::Result<h2::client::SendRequest<bytes::Bytes>>
 where
     T: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let (sender, connection) = h2::client::handshake(io).await.context("h2 handshake")?;
+    let (sender, connection) = h2::client::Builder::new()
+        .initial_window_size(window)
+        .initial_connection_window_size(window)
+        .handshake(io)
+        .await
+        .context("h2 handshake")?;
     tokio::spawn(async move {
         let _ = connection.await;
     });
@@ -143,7 +151,7 @@ mod tests {
         });
 
         let uri: http::Uri = format!("http://{addr}/").parse().unwrap();
-        let sender = connect(&uri).await.unwrap();
+        let sender = connect(&uri, 65_535).await.unwrap();
         let reader = crate::Reader {
             rate: Some(50),
             owed: Arc::default(),
@@ -160,7 +168,7 @@ mod tests {
     #[tokio::test]
     async fn a_url_without_a_known_scheme_is_refused() {
         for url in ["127.0.0.1:8080", "ftp://127.0.0.1/"] {
-            let err = connect(&url.parse().unwrap()).await.unwrap_err();
+            let err = connect(&url.parse().unwrap(), 65_535).await.unwrap_err();
             assert!(err.to_string().contains("--url"), "{url}: {err}");
         }
     }

@@ -185,6 +185,9 @@ struct Config {
     streams: usize,
     /// Octets per second each response is read at. `None` = as fast as it comes.
     read_rate: Option<u64>,
+    /// Receive window, per stream and per connection. The protocol's default is
+    /// 64 KiB, which is itself the bottleneck in a bulk transfer.
+    window: u32,
     duration: Duration,
     warmup: Duration,
     label: String,
@@ -213,6 +216,7 @@ fn parse_args() -> anyhow::Result<Config> {
         rate: None,
         streams: 20,
         read_rate: None,
+        window: 65_535,
         duration: Duration::from_secs(30),
         warmup: Duration::from_secs(3),
         label: "run".to_string(),
@@ -232,6 +236,7 @@ fn parse_args() -> anyhow::Result<Config> {
             "--read-rate" => {
                 config.read_rate = Some(value()?.parse().context("--read-rate")?);
             }
+            "--window" => config.window = value()?.parse().context("--window")?,
             "--duration" | "-D" => config.duration = Duration::from_secs_f64(value()?.parse()?),
             "--warmup" => config.warmup = Duration::from_secs_f64(value()?.parse()?),
             "--label" => config.label = value()?,
@@ -240,7 +245,7 @@ fn parse_args() -> anyhow::Result<Config> {
                 eprintln!(
                     "loadgen --url URL [--rate REQ/S | --closed-loop] [--connections N] \
                      [--streams N] [--duration S] [--warmup S] [--label NAME] \
-                     [--workers N] [--read-rate OCTETS/S]"
+                     [--workers N] [--read-rate OCTETS/S] [--window OCTETS]"
                 );
                 std::process::exit(0);
             }
@@ -261,7 +266,7 @@ async fn run(config: Config) -> anyhow::Result<()> {
 
     let mut senders = Vec::with_capacity(config.connections);
     for _ in 0..config.connections {
-        senders.push(tls::connect(&uri).await?);
+        senders.push(tls::connect(&uri, config.window).await?);
     }
     let senders = Arc::new(senders);
     eprintln!(

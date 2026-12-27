@@ -663,12 +663,20 @@ it has started receiving, less what has arrived. 300 clients read 1 MiB each at
 | 1 MiB / 64 KiB | 245 MB (210-314) | 1.7 MB (1.0-1.9) | 57 MiB (52-57) | 4.9 s (4.5-5.1) |
 | 1 GiB / 4 MiB, never binds | 304 MB (293-314) | 156 MB (156-158) | **454 MiB** (453-459) | 4.5 s (4.5-4.5) |
 
-**The shipped setting is ten times slower here than it needs to be.** A 1 MiB
-connection window holds four full 256 KiB streams, so four slow readers per
-upstream connection block everyone sharing it. A 64 KiB stream window lets
-sixteen progress for the same memory. The default has not been changed: tuning
-pass 1 chose it for fast bulk transfers, and a change has to be measured there
-first. Deployments with slow clients should set `H2PROXYD_STREAM_WINDOW=65536`.
+**The shipped setting is ten times slower here than 64 KiB, and is kept anyway.** A
+1 MiB connection window holds four full 256 KiB streams, so four slow readers per
+upstream connection block everyone sharing it. A 64 KiB stream window lets sixteen
+progress for the same memory, but it caps every download. One stream of 1 MiB
+bodies, client window 4 MiB, median MB/s of three runs in a Linux container:
+
+| Stream window | 0.2 ms round trip | 1 ms round trip |
+|---|---|---|
+| 64 KiB | 189 | 38 |
+| 128 KiB | 318 | 69 |
+| 256 KiB, **as shipped** | **436** | **115** |
+
+With 32 streams in parallel the three are within 10% of each other. Set
+`H2PROXYD_STREAM_WINDOW=65536` where slow clients matter more than single downloads.
 
 ### Cold bursts: the failures a warm-up hides
 
