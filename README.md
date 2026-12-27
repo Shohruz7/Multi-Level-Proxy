@@ -264,6 +264,24 @@ the backpressure bridge, the graceful drain, health checking with ejection,
 active PING probing and probe-back, idempotent retries, `x-forwarded-for`, and
 the abuse guard.
 
+### Deployed on EC2 Graviton
+
+One `c7g.xlarge` (4 vCPUs) proxying to two backends, 1 KiB responses, 50
+connections, measured **open-loop** from a third machine in the same zone:
+
+| 60,000 req/s, five alternating 60 s runs each | p50 | p99 | Failed |
+|---|---|---|---|
+| Through the proxy | 0.59 ms | **0.95 ms** | **0** of 18.0M |
+| Straight to the backends, no TLS | 0.31 ms | 0.45 ms | 0 of 18.0M |
+
+The proxy **and** TLS termination together add **0.53 ms** at p99. 60,000 was the
+top of the sweep, so the limit is somewhere above it. Raw rows:
+[`bench/ec2.csv`](bench/ec2.csv); machines and commit:
+[`bench/ec2.txt`](bench/ec2.txt); harness: [`bench/ec2.py`](bench/ec2.py).
+
+Everything below was measured on a laptop, sharing its cores with the generator
+and the backend.
+
 ### The curve
 
 ![delivered rate and p99 against offered load](bench/curve.svg)

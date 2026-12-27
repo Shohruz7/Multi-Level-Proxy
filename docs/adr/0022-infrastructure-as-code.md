@@ -142,3 +142,13 @@ and the teardown all work. What it found:
 - **The pre-flight checks missed the account itself.** They covered quota and zones,
   not the plan, nor an organization policy that denied EC2 in most regions. The
   runbook now checks both first.
+
+## Amendment (2026-12-26): deployed
+
+After the account moved to a paid plan, the bench layout deployed to `us-east-2` on
+the first try. All four hosts signalled success within seven minutes, `bench/ec2.py`
+ran unmodified, and both stacks were destroyed afterwards. The result is in
+[RESULTS.md](../../Documentation/RESULTS.md#ec2-one-graviton-proxy).
+
+Still untested: the two-zone layout, traffic through the edge load balancer, and
+re-calibrating the abuse guard, which ran in observe-only mode throughout.

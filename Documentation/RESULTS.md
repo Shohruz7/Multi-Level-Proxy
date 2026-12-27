@@ -5,15 +5,13 @@ as important — the exact conditions each one was taken under.
 
 > ## What these numbers are, and what they are not
 >
-> **They are laptop numbers.** Every figure here was produced on one Apple
+> **They are laptop numbers.** With one exception, every figure here was produced on one Apple
 > Silicon machine (10 cores, 24 GB) over **loopback**, with the load generator,
 > the proxy and the backend all competing for the same CPUs. There is no NIC, no
 > network RTT, no load balancer, and no other tenant.
 >
-> **There is no deployed measurement.** The AWS stack in [`infra/`](../infra/) is
-> written, synthesizes, and is checked by template assertions on every push — and
-> its one deploy attempt was refused before any instance launched ([ADR 0022](../docs/adr/0022-infrastructure-as-code.md)).
-> Nothing here is a Graviton number or an NLB number.
+> **One section is not:** [EC2](#ec2-one-graviton-proxy), measured on the deployed
+> stack in [`infra/`](../infra/). Nothing else here is a Graviton number.
 >
 > **What that costs, specifically.** Loopback flatters latency (no wire) and
 > punishes throughput (the generator steals cores). The knee below is where *this
@@ -404,6 +402,41 @@ which is exactly where a p99 gets quoted.
 > correction line should be quoted**, and the honest capability figure is the
 > closed-loop one: ≥210k req/s. The numbers are left in place rather than deleted
 > because how a benchmark misleads is worth keeping on the record.
+
+## EC2: one Graviton proxy
+
+`bench/ec2.py`, 2026-12-26, commit `61ce205`, all in `us-east-2a`: proxy on a
+`c7g.xlarge`, two backends on `c7g.large`, generator on a `c7g.2xlarge`. 1 KiB
+responses, 50 connections, open loop, corrected for coordinated omission.
+
+The sweep, one 15 s run per step, only chooses the rate:
+
+| Offered req/s | 5k | 10k | 15k | 20k | 25k | 30k | 35k | 40k | 45k | 50k | 60k |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| p99 ms | 0.38 | 0.43 | 0.49 | 0.50 | 0.52 | 0.54 | 0.56 | 0.57 | 0.67 | 0.70 | 1.04 |
+
+The measurement is five alternating 60 s runs per arm at 60,000 req/s, medians
+with ranges ([`bench/ec2.csv`](../bench/ec2.csv), [`bench/ec2.txt`](../bench/ec2.txt)):
+
+| | Achieved | p50 ms | p99 ms | p99.9 ms | Failed or unfinished |
+|---|---|---|---|---|---|
+| Proxy | 59,999 | 0.591 (0.579-0.613) | **0.954** (0.880-1.216) | 1.856 (1.369-2.956) | 0 of 18.0M |
+| Direct | 59,999 | 0.308 (0.307-0.310) | 0.453 (0.422-0.523) | 1.289 (0.873-2.424) | 0 of 18.0M |
+
+Paired, the proxy adds **0.532 ms** at p99 (0.442 to 0.693). The proxy's own
+counters agree with the client's: no 5xx, no retries, nothing shed.
+
+How to read it:
+
+- **"Direct" has no TLS**, because the backends speak h2c. The difference is the
+  proxy and TLS termination together.
+- **This is not the proxy's limit.** Every step of the sweep was sustained,
+  including the last, so the knee was not found. p99 rises faster from 50k to 60k
+  than before it, which suggests it is not far off.
+- **The edge load balancer is not in the path.** The generator calls the proxy's
+  private address. Both arms cross the internal balancer in front of the backends.
+- **One session, one zone, one set of machines.** It measures small responses at
+  steady load. The memory, cold-burst and failover results are still laptop runs.
 
 ## Throughput profile — the curve
 

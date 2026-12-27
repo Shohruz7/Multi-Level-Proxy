@@ -4,8 +4,9 @@ A CDK app describing the deployment from design-doc §9.1: an internet-facing
 **NLB passing TCP through** to an ASG of **Graviton** proxies, an internal NLB in
 front of the h2c backends, and a same-AZ load generator.
 
-**It has never run.** One deploy was attempted, on 2026-12-26, and AWS refused the
-instances, so nothing here is a report from a working deployment. What is checked, on every push,
+**It has been deployed once**, on 2026-12-26 in bench mode, for the measurement in
+[RESULTS.md](../Documentation/RESULTS.md#ec2-one-graviton-proxy), and destroyed
+straight after. The two-zone layout has never run. What is checked, on every push,
 is that the app synthesizes and that the resulting template still says what it
 must — see [docs/adr/0022](../docs/adr/0022-infrastructure-as-code.md) for why
 that trade was made and what it costs.
@@ -49,10 +50,10 @@ perfectly and be wrong:
 
 ## Deploying, and taking it down again
 
-Run once, as far as step 4, on 2026-12-26: steps 0 to 3 and 6 work as written,
-and AWS refused the instances because the account was on the free plan
-([ADR 0022](../docs/adr/0022-infrastructure-as-code.md)). Step 5 has still only
-been rehearsed, so expect the first complete run to find something.
+Followed end to end once, on 2026-12-26: about seven minutes to deploy and 44
+to measure, more than half of it idle between runs. The driver runs on your
+laptop, so keep it awake (`caffeinate -i ../bench/ec2.py` on a Mac): a pause does
+not affect a run in progress, but the stack bills through it ([ADR 0022](../docs/adr/0022-infrastructure-as-code.md)).
 
 **Images before instances.** The registries are their own stack, so they can be
 filled before anything boots. Every host reports its boot to CloudFormation, so
