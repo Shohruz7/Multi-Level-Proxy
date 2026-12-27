@@ -175,6 +175,12 @@ async fn spawn_backend(script: Arc<Script>) -> SocketAddr {
                             })
                             .await;
                         }
+                        // Begun and never finished, so it is live for as long as
+                        // the test is.
+                        b"/hold" => {
+                            peer.send_headers(stream_id.get(), &[header(":status", "200")], false)
+                                .await;
+                        }
                         b"/big" => {
                             peer.send_headers(stream_id.get(), &[header(":status", "200")], false)
                                 .await;
@@ -598,9 +604,10 @@ async fn the_stream_peak_is_counted_at_the_open_and_never_decays() {
     peer.client_handshake().await;
     const OPEN: u32 = 24;
     for n in 0..OPEN {
-        // Large responses, so all of these are still in flight together rather
-        // than completing one at a time and never overlapping.
-        peer.send_headers(n * 2 + 1, &request("/big"), true).await;
+        // Responses that never end, so all of these are live together on both
+        // sides. A large one is not enough: the proxy buffers up to a stream
+        // window of it, and the backend's stream can end before the last opens.
+        peer.send_headers(n * 2 + 1, &request("/hold"), true).await;
     }
 
     settles(|| {
