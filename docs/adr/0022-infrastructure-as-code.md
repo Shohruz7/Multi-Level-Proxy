@@ -152,3 +152,26 @@ ran unmodified, and both stacks were destroyed afterwards. The result is in
 
 Still untested: the two-zone layout, traffic through the edge load balancer, and
 re-calibrating the abuse guard, which ran in observe-only mode throughout.
+
+## Amendment (2026-12-29): the bench scripts get their own role
+
+The stack deployed again on 2026-12-28 and nothing could be measured: every SSM
+command ended `Failed`, `AccessDenied`, response code -1 and no output, `id -u`
+included. The same login had run 22 commands on 2026-12-26.
+
+What a throwaway instance established the next day:
+
+| Caller, same instance and command | Result |
+|---|---|
+| `aws login` credentials, administrator | refused |
+| the same, with the organization's region policy detached | refused |
+| an ordinary role assumed with those credentials | runs |
+
+The first suspect was that region policy, added to the organization 15 minutes
+before the first failure, whose last statement denies a request that names no region.
+The IAM simulator agreed with the theory. The experiment did not, so the policy was
+put back as it was. **Why** AWS refuses the login session is still unknown.
+
+So `h2proxy-tester` exists, in a stack of its own because it outlives the other two.
+A role that can send a shell command is root on whatever it can reach, so it reaches
+only instances tagged `project=h2proxy`, and a template test holds it to that.

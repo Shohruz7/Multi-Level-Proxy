@@ -21,6 +21,7 @@ import { Match, Template } from 'aws-cdk-lib/assertions';
 
 import { H2ProxyStack } from '../lib/h2proxy-stack';
 import { H2ProxyRegistryStack } from '../lib/registry-stack';
+import { H2ProxyTesterStack } from '../lib/tester-stack';
 
 /**
  * Synthesize under the *same* context the CLI uses.
@@ -39,14 +40,16 @@ function synth(extraContext: Record<string, string> = {}) {
   const app = new App({ context: { ...context, ...extraContext } });
   const registries = new H2ProxyRegistryStack(app, 'TestRegistries');
   const stack = new H2ProxyStack(app, 'TestStack', { registries });
+  const tester = new H2ProxyTesterStack(app, 'TestTester', { benchStackName: stack.stackName });
   return {
     template: Template.fromStack(stack),
     registry: Template.fromStack(registries),
+    tester: Template.fromStack(tester),
     assembly: app.synth(),
   };
 }
 
-const { template, registry, assembly } = synth();
+const { template, registry, tester, assembly } = synth();
 
 /**
  * Flatten a CloudFormation string expression back into text.
@@ -491,6 +494,31 @@ describe('the security groups', () => {
       ),
     );
     assert.deepEqual(open, [], 'no ingress rule may be world-open');
+  });
+});
+
+describe('the tester role', () => {
+  it('can run commands on this project\'s hosts and no others', () => {
+    // Without the tag condition the role is root on every host in the account.
+    const [policy] = Object.values(tester.findResources('AWS::IAM::Policy'));
+    const statements = policy.Properties.PolicyDocument.Statement as {
+      Action: string | string[];
+      Resource: unknown;
+      Condition?: unknown;
+    }[];
+    const send = statements.filter((s) => [s.Action].flat().includes('ssm:SendCommand'));
+    const onHosts = send.filter((s) => flatten(s.Resource).includes(':instance/'));
+    assert.equal(onHosts.length, 1);
+    assert.deepEqual(onHosts[0].Condition, {
+      StringEquals: { 'ssm:resourceTag/project': 'h2proxy' },
+    });
+    const others = send.filter((s) => s !== onHosts[0]).map((s) => flatten(s.Resource));
+    assert.equal(others.length, 1);
+    assert.match(others[0], /:document\/AWS-RunShellScript$/);
+  });
+
+  it('keeps the name the documented profile spells', () => {
+    tester.hasResourceProperties('AWS::IAM::Role', { RoleName: 'h2proxy-tester' });
   });
 });
 

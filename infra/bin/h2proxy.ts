@@ -10,6 +10,7 @@ import { App } from 'aws-cdk-lib';
 
 import { H2ProxyStack } from '../lib/h2proxy-stack';
 import { H2ProxyRegistryStack } from '../lib/registry-stack';
+import { H2ProxyTesterStack } from '../lib/tester-stack';
 
 const app = new App();
 
@@ -17,9 +18,14 @@ const registries = new H2ProxyRegistryStack(app, 'H2ProxyRegistryStack', {
   description: 'h2proxy: image registries, deployed and filled before H2ProxyStack',
 });
 
-new H2ProxyStack(app, 'H2ProxyStack', {
+const bench = new H2ProxyStack(app, 'H2ProxyStack', {
   registries,
   description:
     'h2proxy: NLB (TCP passthrough) -> Graviton proxy ASG -> internal NLB -> backend ASG, ' +
     'with a same-AZ load generator (design doc §10.3)',
+});
+
+new H2ProxyTesterStack(app, 'H2ProxyTesterStack', {
+  benchStackName: bench.stackName,
+  description: 'h2proxy: the role the bench scripts run as. Free, and meant to stay deployed',
 });

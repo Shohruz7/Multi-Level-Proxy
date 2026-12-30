@@ -126,11 +126,10 @@ also what surfaced the release-only flow-control bug.
 
 ## What was cut, and honestly why
 
-- **The AWS deployment.** The stack is written and template-tested and has never
-  run (ADR 0022). Every performance number in this repository is loopback on a
-  ten-core laptop where the load generator competes with the proxy for CPU, and
-  [RESULTS.md](../Documentation/RESULTS.md) labels each one with the environment
-  that produced it.
+- **The AWS deployment**, at the time. It has since run twice, on 2026-12-26 and
+  2026-12-29 (ADR 0022), and [RESULTS.md](../Documentation/RESULTS.md) labels each
+  number with the environment that produced it. Still never run: the two-zone layout,
+  and traffic through the edge load balancer.
 - **Server push, an HTTP/1.1 downgrade path, a dynamic control plane.** Stated
   non-goals from week 1, and still the right call: none of them would have
   taught anything the rest did not.
@@ -141,7 +140,7 @@ also what surfaced the release-only flow-control bug.
 
 ## If there were a week 9
 
-1. **Deploy it**, and re-calibrate the guard against real traffic shape. Every
+1. ~~**Deploy it**~~ (done), and re-calibrate the guard against real traffic shape. Every
    threshold is already an environment variable for that reason.
 2. **A `--closed-loop` vs open-loop study across the whole curve**, published as
    a chart. The data is already collected per step; nothing has plotted the two

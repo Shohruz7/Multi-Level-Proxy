@@ -115,3 +115,26 @@ could have been found by reading:
 The general lesson is in [the retrospective](../retrospective.md): an artifact
 that has never been executed is a hypothesis, however carefully it was written
 and however many documents cite it.
+
+## Amendment (2026-12-29): asked again on Graviton, and the answer changed
+
+The verdict above left the question open for "real hardware where the deployed run
+would put the proxy under genuine allocator pressure". On a `c7g.xlarge`, same commit,
+the two builds alternating
+([RESULTS.md](../../Documentation/RESULTS.md#ec2-against-haproxy-and-envoy)):
+
+| | system (musl) | jemalloc |
+|---|---|---|
+| CPU per request at 40,000 req/s | 54.6 us (54.0-59.7) | **37.8 us** (37.4-37.9) |
+| p99 at 40,000 req/s | 0.43 ms (0.41-0.44) | **0.38 ms** (0.37-0.39) |
+| Highest rate with p99 under 3 ms | 60,000 | **160,000** (160,000-180,000) |
+| RSS under that steady load | 10 MiB (7-11) | 11 MiB (10-12) |
+| Peak RSS, 300 slow clients | 55 MiB (54-77) | 60 MiB (60-64) |
+
+None of the CPU, p99 or rate ranges overlap. The 13x memory cost that decided the
+first verdict did not appear: that was a 10-core laptop, this is 4 cores, and
+jemalloc sizes its arenas by core count, which is the likely reason but was not tested.
+
+**On this evidence jemalloc should be the default for the deployed image.** The
+default has not been changed yet; the memory cost on machines with many cores should
+be measured, or the arena count capped, when it is.

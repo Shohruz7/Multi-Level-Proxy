@@ -279,6 +279,23 @@ top of the sweep, so the limit is somewhere above it. Raw rows:
 [`bench/ec2.csv`](bench/ec2.csv); machines and commit:
 [`bench/ec2.txt`](bench/ec2.txt); harness: [`bench/ec2.py`](bench/ec2.py).
 
+### Against HAProxy and Envoy
+
+The same `c7g.xlarge`, the same load, 4 threads each:
+
+| | h2proxy | h2proxy, jemalloc | HAProxy 3.2 | Envoy 1.36 |
+|---|---|---|---|---|
+| p99 at 40,000 req/s | 0.43 ms | **0.38 ms** | 0.40 ms | 6.16 ms |
+| CPU per request | 54.6 us | **37.8 us** | 48.3 us | 96.1 us |
+| Highest rate with p99 under 3 ms | 60,000 | **160,000** | 100,000 | under 30,000 |
+| Peak memory, 300 slow clients | **55 MiB** | 60 MiB | 59 MiB | 348 MiB |
+| Median time for a slow client to finish | 35.9 s | 35.8 s | 8.6 s | **4.1 s** |
+
+No proxy failed a request in these runs. As built by default, h2proxy loses to HAProxy on CPU and
+on the highest rate; built with jemalloc it leads both. Its median slow
+client waits longest, though HAProxy's slowest wait as long. Ranges, method and caveats are in
+[RESULTS.md](Documentation/RESULTS.md#ec2-against-haproxy-and-envoy).
+
 Everything below was measured on a laptop, sharing its cores with the generator
 and the backend.
 
@@ -360,7 +377,7 @@ come from `h2load` at the client rather than from the proxy's own metrics.
 | Threshold headroom vs. legitimate traffic | 12.5x–20x, measured |
 | Throughput, before vs. after all of week 7 | 82,985 → 86,711 req/s, **no measurable cost** |
 | Flow-control windows, swept | defaults kept: 96% of the best bulk throughput at ~28% of the memory |
-| jemalloc vs musl's allocator | **not adopted**: latency difference inside the noise, RSS **13× higher** |
+| jemalloc vs musl's allocator, on the laptop | latency difference inside the noise, RSS **13× higher**. On Graviton it is [the other way round](#against-haproxy-and-envoy) |
 
 The last row is the one that took discipline: the through-proxy baseline was
 captured *before* any week-7 code landed, because once the guard is in the frame
@@ -381,7 +398,7 @@ The AWS topology is defined as TypeScript CDK in [`infra/`](infra/): an
 internet-facing NLB passing TCP through to a Graviton auto-scaling group,
 backends behind an internal NLB, ECR repositories for the three images, and a
 same-AZ load generator sized above the proxy it drives. It is checked on every
-push by 25 template assertions that run with no AWS credentials, so a stack that
+push by 28 template assertions that run with no AWS credentials, so a stack that
 reaches for an account fails the build
 ([ADR 0022](docs/adr/0022-infrastructure-as-code.md)). One assertion executes the
 generated bootstrap script instead of matching it as text, which is how a shell

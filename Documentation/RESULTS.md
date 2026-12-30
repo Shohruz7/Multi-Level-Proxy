@@ -5,13 +5,14 @@ as important — the exact conditions each one was taken under.
 
 > ## What these numbers are, and what they are not
 >
-> **They are laptop numbers.** With one exception, every figure here was produced on one Apple
+> **They are laptop numbers.** With two exceptions, every figure here was produced on one Apple
 > Silicon machine (10 cores, 24 GB) over **loopback**, with the load generator,
 > the proxy and the backend all competing for the same CPUs. There is no NIC, no
 > network RTT, no load balancer, and no other tenant.
 >
-> **One section is not:** [EC2](#ec2-one-graviton-proxy), measured on the deployed
-> stack in [`infra/`](../infra/). Nothing else here is a Graviton number.
+> **Two sections are not:** [EC2](#ec2-one-graviton-proxy) and
+> [EC2 against HAProxy and Envoy](#ec2-against-haproxy-and-envoy), measured on the
+> deployed stack in [`infra/`](../infra/). Nothing else here is a Graviton number.
 >
 > **What that costs, specifically.** Loopback flatters latency (no wire) and
 > punishes throughput (the generator steals cores). The knee below is where *this
@@ -436,7 +437,55 @@ How to read it:
 - **The edge load balancer is not in the path.** The generator calls the proxy's
   private address. Both arms cross the internal balancer in front of the backends.
 - **One session, one zone, one set of machines.** It measures small responses at
-  steady load. The memory, cold-burst and failover results are still laptop runs.
+  steady load. Memory, cold bursts and failover are in the next section.
+
+## EC2: against HAProxy and Envoy
+
+`bench/compare.py`, 2026-12-29, commit `5e75ea8`, on the same four machine types as
+the section above. Every proxy runs on the one `c7g.xlarge` with 4 threads and only
+the one under test gets traffic. All speak TLS 1.3 with one cipher to the client and
+h2c straight to both backends, not through the balancer, so these figures do not
+compare with the section above. Medians with ranges
+([`bench/compare.csv`](../bench/compare.csv), [`bench/compare.txt`](../bench/compare.txt)).
+"jemalloc" is the same commit built with `FEATURES=jemalloc`.
+
+| | h2proxy | h2proxy, jemalloc | HAProxy 3.2 | Envoy 1.36 |
+|---|---|---|---|---|
+| p50 ms at 40,000 req/s | 0.28 (0.28-0.30) | **0.27** (0.26-0.27) | 0.29 (0.29-0.30) | 1.97 (1.86-3.57) |
+| p99 ms at 40,000 req/s | 0.43 (0.41-0.44) | **0.38** (0.37-0.39) | 0.40 (0.40-0.42) | 6.16 (5.61-31.94) |
+| CPU per request, us | 54.6 (54.0-59.7) | **37.8** (37.4-37.9) | 48.3 (47.8-48.4) | 96.1 (93.3-99.8) |
+| Highest rate with p99 under 3 ms, req/s | 60,000 (60,000-60,000) | **160,000** (160,000-180,000) | 100,000 (90,000-110,000) | 0 (0-30,000) |
+| Cold burst, 500 x 40 at once: req/s | 82,748 | **212,464** | 127,989 | 69,450 |
+| Peak memory, 300 slow clients, MiB | **55** (54-77) | 60 (60-64) | 59 (57-59) | 348 (348-349) |
+| Median time for a slow client to finish, s | 35.9 (33.6-36.1) | 35.8 (34.0-36.5) | 8.6 (7.4-9.6) | **4.1** (4.1-4.1) |
+| Failed requests, all of the above | 0 | 0 | 0 | 0 |
+
+Five alternating 20 s runs for the first three rows, three rounds for the rest. One
+backend was also killed twice under 20,000 req/s, for the jemalloc build only:
+1,000,000 of 1,000,000 requests succeeded, with 13 retries and 2 ejections.
+
+How to read it:
+
+- **As shipped, h2proxy loses to HAProxy** on CPU per request and by a wide margin on
+  the highest rate. The allocator is the difference: with jemalloc it leads both.
+  [ADR 0010](../docs/adr/0010-jemalloc-allocator.md) has what that overturns.
+- **Slow clients wait for the memory bound.** Each could have read its 1 MiB in 4 s.
+  Envoy buffers and lets them; h2proxy holds a sixth of the memory and takes nine
+  times as long, because four slow readers fill an upstream connection's window
+  ([Slow clients](#slow-clients-what-the-bound-is-worth) has the measurement and the
+  settings that change it). HAProxy holds as little and its median is a quarter of
+  h2proxy's, but its slowest 1% take just as long: 34-40 s against 37-38 s.
+- **The jemalloc build's highest rate comes from a second sweep**, because the first
+  stopped at 120,000 with it still inside the limit
+  ([`bench/compare-ceiling.csv`](../bench/compare-ceiling.csv)). The generator said it
+  kept its schedule in every run that counts as sustained. That sweep starts at 120,000,
+  which overloads the other two; Envoy left requests unfinished there.
+- **Envoy's 0 is a median.** It passed 3 ms at the lowest rate offered, 30,000, in two
+  rounds of three. A trial at 60,000 overloaded it, which is why the latency rows use
+  40,000. Its configuration, like HAProxy's, is ours
+  ([`bench/rivals/`](../bench/rivals/)), and someone who knows it well may do better.
+- **One session, one zone, 1 KiB responses, 50 connections**, and the abuse guard in
+  observe-only mode.
 
 ## Throughput profile — the curve
 
@@ -765,6 +814,10 @@ win". The number is in
 [ADR 0010](../docs/adr/0010-jemalloc-allocator.md#the-measurement-2026-08-09--and-the-verdict);
 the summary is that **jemalloc is not enabled**.
 
+> **Overtaken on 2026-12-29.** On Graviton under real load it costs 1 MiB and more than
+> doubles the highest rate: see [EC2 against HAProxy and Envoy](#ec2-against-haproxy-and-envoy).
+> What follows is the laptop measurement as it was taken.
+
 | | system (musl) | jemalloc |
 |---|---|---|
 | Throughput | 20,000 req/s | 20,000 req/s (+0.0%) |
@@ -821,4 +874,5 @@ just attack       # Rapid Reset + backend kill, each with a control
 just soak         # five minutes, backend dying throughout
 just bench-hot    # criterion micro-benchmarks
 just synth        # the CDK stack's template assertions
+bench/compare.py  # against HAProxy and Envoy, deployed: infra/README.md, step 5
 ```

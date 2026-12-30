@@ -4,9 +4,10 @@ A CDK app describing the deployment from design-doc §9.1: an internet-facing
 **NLB passing TCP through** to an ASG of **Graviton** proxies, an internal NLB in
 front of the h2c backends, and a same-AZ load generator.
 
-**It has been deployed once**, on 2026-12-26 in bench mode, for the measurement in
+**It has been measured twice**, on 2026-12-26 and 2026-12-29, both in bench mode, for
+the two EC2 sections of
 [RESULTS.md](../Documentation/RESULTS.md#ec2-one-graviton-proxy), and destroyed
-straight after. The two-zone layout has never run. What is checked, on every push,
+straight after each. The two-zone layout has never run. What is checked, on every push,
 is that the app synthesizes and that the resulting template still says what it
 must — see [docs/adr/0022](../docs/adr/0022-infrastructure-as-code.md) for why
 that trade was made and what it costs.
@@ -107,12 +108,19 @@ for pair in h2proxyd:Proxy backend:Backend loadgen:LoadGen; do
     -t "$uri:$TAG" .. && docker push "$uri:$TAG"
 done
 
+PROXY=$(aws cloudformation describe-stacks --stack-name H2ProxyRegistryStack \
+  --query "Stacks[0].Outputs[?OutputKey=='ProxyRepositoryUri'].OutputValue" --output text)
+
 # 4. Everything else.
 npx cdk deploy H2ProxyStack -c bench=1 --parameters H2ProxyStack:ImageTag="$TAG"
 
-# 5. The measurement, about 20 minutes. It runs on the generator over SSM and
-#    writes bench/ec2.csv and bench/ec2.txt here. Read both before step 6.
+# 5. The measurements, over SSM. Run them as the tester role: see below for why.
+#    ec2.py writes bench/ec2.csv and bench/ec2.txt; compare.py, which needs the
+#    h2proxy images named, writes bench/compare.csv and bench/compare.txt.
+export AWS_PROFILE=h2proxy-tester
 ../bench/ec2.py
+IMAGES="h2proxy=$PROXY:$TAG" ../bench/compare.py
+unset AWS_PROFILE
 
 #    For anything by hand (needs the Session Manager plugin):
 aws ssm start-session --target "$(aws cloudformation describe-stacks \
@@ -120,7 +128,32 @@ aws ssm start-session --target "$(aws cloudformation describe-stacks \
   "Stacks[0].Outputs[?OutputKey=='LoadGenInstanceId'].OutputValue" --output text)"
 
 # 6. **Tear it down.** See the cost note below for why this is a numbered step.
-npx cdk destroy --all -c bench=1
+npx cdk destroy H2ProxyStack H2ProxyRegistryStack -c bench=1
+```
+
+### The tester role
+
+The bench scripts run as `h2proxy-tester`, a role with its own stack because it is
+free and stays deployed while the others come and go. AWS refuses SSM commands
+sent with `aws login` credentials: `send-command` succeeds, then every invocation
+ends `Failed`, `AccessDenied`, response code -1 and no output. The same command
+from a role assumed with those credentials runs
+([ADR 0022](../docs/adr/0022-infrastructure-as-code.md)).
+
+It can send shell commands to instances tagged `project=h2proxy`, read their
+output, and look up the stack and its hosts. It cannot deploy or destroy anything:
+use your own login for that. Name the two other stacks when tearing down, because
+`cdk destroy --all` takes this one too.
+
+```sh
+# Once per account:
+npx cdk deploy H2ProxyTesterStack --exclusively
+
+# Once per laptop, in ~/.aws/config. No keys: it borrows your `aws login` session.
+[profile h2proxy-tester]
+role_arn = arn:aws:iam::<account>:role/h2proxy-tester
+source_profile = default
+region = us-east-2
 ```
 
 ### Running the measurement
@@ -169,8 +202,8 @@ saturation is plausibly $20–30, almost none of it the compute.
 **What keeps billing if you walk away:** the NAT gateway (~$32/month at zero
 traffic), two NLBs (~$32/month), five instances (~$590/month), their EBS
 volumes, and any idle public IPv4 addresses. Note that scaling the ASGs to zero
-by hand does **not** work — `minCapacity: 2` puts them back. `cdk destroy --all`
-is the off switch, and the ECR repositories are `emptyOnDelete` so they go too.
+by hand does **not** work — `minCapacity: 2` puts them back. `cdk destroy H2ProxyStack
+H2ProxyRegistryStack` is the off switch, and the ECR repositories are `emptyOnDelete` so they go too.
 
 A note on the NAT gateway, since it is the largest idle line item and the
 obvious thing to remove: replacing it with VPC endpoints needs five interface
@@ -186,6 +219,7 @@ failure mode. For one that stays up, it is. It is left as NAT deliberately.
 bin/h2proxy.ts        app entry — no `env`, deliberately
 lib/h2proxy-stack.ts  the topology
 lib/registry-stack.ts the image registries, deployed first
+lib/tester-stack.ts   the role the bench scripts run as, deployed once and kept
 lib/user-data.ts      host bootstrap: sysctls, fd limits, systemd units
 test/stack.test.ts    the template assertions above
 ```
