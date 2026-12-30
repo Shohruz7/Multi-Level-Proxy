@@ -376,6 +376,8 @@ pub struct UpstreamConnection<IO> {
     /// The size `conn_recv_window` was opened to; the handshake's stream-0
     /// WINDOW_UPDATE is derived from it rather than from the default constant.
     conn_window: i32,
+    /// What a response's window may grow to (`Tuning::stream_window`).
+    stream_window: i32,
     ready: VecDeque<StreamId>,
     /// Upstream stream id → the client stream waiting on it.
     routes: HashMap<StreamId, Route>,
@@ -470,8 +472,9 @@ impl<IO: AsyncRead + AsyncWrite + Unpin + Send + 'static> UpstreamConnection<IO>
                 local_settings.initial_window_size as i32,
             ),
             conn_send_window: Window::new(defaults.initial_window_size as i32),
-            conn_recv_window: RecvWindow::new(tuning.connection_window),
+            conn_recv_window: RecvWindow::shared(tuning.connection_window),
             conn_window: tuning.connection_window,
+            stream_window: tuning.stream_window,
             ready: VecDeque::new(),
             routes: HashMap::new(),
             requests: HashMap::new(),
@@ -1017,8 +1020,13 @@ impl<IO: AsyncRead + AsyncWrite + Unpin + Send + 'static> UpstreamConnection<IO>
         }
         self.stats.unbuffer(n);
         if let Some(stream) = self.streams.get_mut(id)
-            && let Some(increment) = stream.recv_window.release(n)
+            && let Some(mut increment) = stream.recv_window.release(n)
         {
+            // This client is keeping up enough to earn credit, and nobody is
+            // short of it: let the backend run further ahead of the round trip.
+            if self.conn_recv_window.is_roomy() {
+                increment += stream.recv_window.grow(self.stream_window);
+            }
             self.queue_frame(&Frame::WindowUpdate {
                 stream_id: id,
                 increment,

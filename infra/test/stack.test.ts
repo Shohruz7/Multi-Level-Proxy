@@ -450,6 +450,10 @@ describe('benchmark mode', () => {
 
   it('keeps every hop in one zone, with one proxy to attribute numbers to', () => {
     bench.resourceCountIs('AWS::EC2::Subnet', 2);
+    const zone = (t: Template) => Object.values(t.findResources('AWS::EC2::Subnet'))
+      .map((s) => s.Properties.AvailabilityZone['Fn::Select'][0]);
+    assert.deepEqual(zone(bench), [0, 0]);
+    assert.deepEqual(zone(synth({ bench: '1', zone: '1' }).template), [1, 1]);
     assert.deepEqual(groupSizes(bench), ['Backend 2', 'Proxies 1']);
   });
 

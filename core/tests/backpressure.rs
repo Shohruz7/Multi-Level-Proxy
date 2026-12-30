@@ -89,8 +89,11 @@ async fn spawn_firehose() -> (std::net::SocketAddr, Arc<std::sync::atomic::Atomi
     (addr, written)
 }
 
-async fn spawn_proxy(backend: std::net::SocketAddr) -> (TcpStream, Arc<Shared>) {
-    let shared = Shared::new(vec![Backend::new(backend)], 8);
+async fn spawn_proxy(
+    backend: std::net::SocketAddr,
+    upstream_conns: usize,
+) -> (std::net::SocketAddr, Arc<Shared>) {
+    let shared = Shared::new(vec![Backend::new(backend)], upstream_conns);
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let addr = listener.local_addr().expect("addr");
     let (shutdown_tx, _) = broadcast::channel(1);
@@ -113,14 +116,14 @@ async fn spawn_proxy(backend: std::net::SocketAddr) -> (TcpStream, Arc<Shared>) 
         }
     });
 
-    let client = TcpStream::connect(addr).await.expect("connect");
-    (client, shared)
+    (addr, shared)
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_slow_client_throttles_a_fast_backend_instead_of_filling_memory() {
     let (backend, backend_written) = spawn_firehose().await;
-    let (socket, shared) = spawn_proxy(backend).await;
+    let (addr, shared) = spawn_proxy(backend, 8).await;
+    let socket = TcpStream::connect(addr).await.expect("connect");
 
     let (mut send_request, connection) = h2::client::handshake(socket).await.expect("handshake");
     let driver = tokio::spawn(async move {
@@ -198,7 +201,8 @@ async fn a_client_that_stops_reading_entirely_still_bounds_memory() {
     // single octet of capacity. A proxy that treats "received" as "delivered"
     // would buffer the entire 64 MiB here.
     let (backend, _written) = spawn_firehose().await;
-    let (socket, shared) = spawn_proxy(backend).await;
+    let (addr, shared) = spawn_proxy(backend, 8).await;
+    let socket = TcpStream::connect(addr).await.expect("connect");
 
     let (mut send_request, connection) = h2::client::handshake(socket).await.expect("handshake");
     let driver = tokio::spawn(async move {
@@ -237,7 +241,8 @@ async fn credit_returns_once_the_client_drains() {
     // The other half of the claim: withholding is not stalling. A client that
     // resumes must get the rest of its response.
     let (backend, _written) = spawn_firehose().await;
-    let (socket, _shared) = spawn_proxy(backend).await;
+    let (addr, _shared) = spawn_proxy(backend, 8).await;
+    let socket = TcpStream::connect(addr).await.expect("connect");
 
     let (mut send_request, connection) = h2::client::handshake(socket).await.expect("handshake");
     let driver = tokio::spawn(async move {
@@ -281,4 +286,56 @@ async fn credit_returns_once_the_client_drains() {
     drop(body);
     drop(send_request);
     let _ = tokio::time::timeout(Duration::from_secs(2), driver).await;
+}
+
+/// Request the firehose on a connection of its own, and return the unread body.
+async fn open_firehose(proxy: std::net::SocketAddr) -> h2::RecvStream {
+    let socket = TcpStream::connect(proxy).await.expect("connect");
+    let (mut send_request, connection) = h2::client::handshake(socket).await.expect("handshake");
+    tokio::spawn(async move {
+        let _ = connection.await;
+    });
+    let request = http::Request::builder()
+        .uri("http://proxy.example/firehose")
+        .body(())
+        .expect("request");
+    let (response, _) = send_request.send_request(request, true).expect("send");
+    tokio::time::timeout(TIMEOUT, response)
+        .await
+        .expect("a response head")
+        .expect("no error")
+        .into_body()
+}
+
+/// Read until `want` octets have arrived, crediting each chunk back.
+async fn read(body: &mut h2::RecvStream, want: usize) {
+    let mut got = 0;
+    while got < want {
+        let chunk = body.data().await.expect("more body").expect("no error");
+        got += chunk.len();
+        body.flow_control()
+            .release_capacity(chunk.len())
+            .expect("release");
+    }
+}
+
+/// Four stalled readers at 256 KiB each used to hold the whole 1 MiB connection
+/// window, and everyone else on that backend connection waited for them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stalled_readers_leave_room_for_others_on_the_same_backend_connection() {
+    let (backend, _) = spawn_firehose().await;
+    let (addr, _shared) = spawn_proxy(backend, 1).await;
+
+    let mut stalled = Vec::new();
+    for _ in 0..6 {
+        stalled.push(open_firehose(addr).await);
+    }
+    // Long enough for the backend to spend whatever credit those six give it.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    let mut reader = open_firehose(addr).await;
+    tokio::time::timeout(Duration::from_secs(5), read(&mut reader, 4 * 1024 * 1024))
+        .await
+        .expect("a reader that keeps up must not wait for readers that do not");
+    drop(stalled);
 }

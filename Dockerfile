@@ -19,8 +19,8 @@
 # `scratch` suffices. Building on an arm64 host (Apple Silicon / Graviton) keeps
 # this a same-CPU musl build, not a cross-arch one.
 #
-# The allocator is a build argument (docs/adr/0010): `--build-arg FEATURES=jemalloc`
-# produces the benchmark/production arm, and the default produces the control.
+# The allocator is a build argument (docs/adr/0010): h2proxyd gets jemalloc unless
+# told otherwise, and `--build-arg FEATURES=` produces the control with musl's.
 # Both are built from this one file so that an A/B between them differs in the
 # allocator and in nothing else.
 
@@ -36,7 +36,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 
 ARG TARGET=aarch64-unknown-linux-musl
-ARG FEATURES=""
+# Left unset, so that an empty value can mean "none".
+ARG FEATURES
 # Which workspace binary to build. The default keeps `docker build .` meaning
 # what it has always meant.
 ARG PACKAGE=h2proxyd
@@ -72,7 +73,8 @@ ENV CC_aarch64_unknown_linux_musl=musl-gcc \
 # here, not in Cargo.toml, so that development and test builds stay quick.
 ENV CARGO_PROFILE_RELEASE_LTO=fat CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1
 
-RUN cargo build --release --locked --target "$TARGET" -p "$PACKAGE" \
+RUN if [ "$PACKAGE" = h2proxyd ]; then : "${FEATURES=jemalloc}"; fi \
+    && cargo build --release --locked --target "$TARGET" -p "$PACKAGE" \
         ${FEATURES:+--features "$FEATURES"} \
     && cp "target/${TARGET}/release/${PACKAGE}" /app
 
@@ -83,6 +85,9 @@ COPY --from=build /app /app
 # are metadata and the defaults below are read only by h2proxyd — the other two
 # binaries ignore them, which is why one final stage serves all three.
 EXPOSE 8443 9090
+# jemalloc sizes itself by core count, at four arenas a core: 62 MiB on ten cores,
+# 33 MiB capped here (docs/adr/0010).
 ENV H2PROXYD_LISTEN=0.0.0.0:8443 \
-    H2PROXYD_METRICS=0.0.0.0:9090
+    H2PROXYD_METRICS=0.0.0.0:9090 \
+    _RJEM_MALLOC_CONF=narenas:4
 ENTRYPOINT ["/app"]

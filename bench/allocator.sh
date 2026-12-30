@@ -42,7 +42,7 @@ echo "building the load generator" >&2
 (cd "$ROOT" && cargo build --release -p loadgen)
 
 echo "building both arms from the same Dockerfile" >&2
-docker build --platform linux/arm64 -t h2proxyd:system  "$ROOT" >/dev/null
+docker build --platform linux/arm64 -t h2proxyd:system --build-arg FEATURES= "$ROOT" >/dev/null
 docker build --platform linux/arm64 -t h2proxyd:jemalloc --build-arg FEATURES=jemalloc "$ROOT" >/dev/null
 docker build --platform linux/arm64 -f "$ROOT/backend/Dockerfile" -t h2backend:bench "$ROOT" >/dev/null
 

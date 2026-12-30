@@ -62,7 +62,8 @@ use tokio::sync::{broadcast, mpsc, watch};
 use tracing::{debug, trace, warn};
 
 use crate::flow::{
-    CONNECTION_WINDOW, MAX_WINDOW_SIZE, RecvWindow, SEND_BUDGET, STREAM_INITIAL_WINDOW, Window,
+    CONNECTION_WINDOW, MAX_WINDOW_SIZE, RecvWindow, SEND_BUDGET, STREAM_INITIAL_WINDOW,
+    STREAM_START_WINDOW, Window,
 };
 use crate::frame::{
     DEFAULT_MAX_FRAME_SIZE, Decoded, Frame, FrameCodec, FrameType, MAX_ALLOWED_FRAME_SIZE,
@@ -310,7 +311,9 @@ pub struct Tuning {
     /// buys throughput on a fast link and raises the ceiling of octets the proxy
     /// may hold for a client that has stopped reading.
     pub connection_window: i32,
-    /// The per-stream receive window, advertised as `INITIAL_WINDOW_SIZE`.
+    /// The per-stream receive window, advertised to clients as
+    /// `INITIAL_WINDOW_SIZE`. For backends it is the ceiling a response's window
+    /// grows to from `flow::STREAM_START_WINDOW`.
     pub stream_window: i32,
     /// `SETTINGS_MAX_CONCURRENT_STREAMS`, advertised to clients.
     pub max_concurrent_streams: u32,
@@ -354,7 +357,7 @@ impl Tuning {
     /// limit a peer who opens nothing (see [`Settings::client`]).
     pub fn client_settings(&self) -> Settings {
         Settings {
-            initial_window_size: self.stream_window as u32,
+            initial_window_size: self.stream_window.min(STREAM_START_WINDOW) as u32,
             ..Settings::client()
         }
     }

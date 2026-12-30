@@ -64,8 +64,9 @@ const WINDOW: u32 = 16;
 
 /// A large enough body that the client can cancel *during* it, which is the
 /// ending that leaves the most state behind: a lease, an upstream stream, an
-/// unreleased flow-control window, and octets in the bridge.
-const BIG_BODY: usize = 128 * 1024;
+/// unreleased flow-control window, and octets in the bridge. Exactly the window a
+/// response starts with, because this backend sends it without waiting for credit.
+const BIG_BODY: usize = h2proxy_core::flow::STREAM_START_WINDOW as usize;
 
 /// What the client asked for, and therefore what should come back.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

@@ -46,6 +46,12 @@ pub const CONNECTION_WINDOW: i32 = 1024 * 1024;
 /// The stream-level receive window we advertise as `INITIAL_WINDOW_SIZE`.
 pub const STREAM_INITIAL_WINDOW: i32 = 256 * 1024;
 
+/// The window a response starts with on the upstream leg. It grows from here to
+/// [`STREAM_INITIAL_WINDOW`] while its connection has credit to spare
+/// ([`RecvWindow::grow`]): four slow readers holding the full window each would
+/// fill [`CONNECTION_WINDOW`] and stop everyone else on it.
+pub const STREAM_START_WINDOW: i32 = 64 * 1024;
+
 /// The stream-0 WINDOW_UPDATE that lifts the connection window from the
 /// protocol default up to [`CONNECTION_WINDOW`], sent once at handshake.
 pub const CONNECTION_WINDOW_BOOTSTRAP: u32 = connection_window_bootstrap(CONNECTION_WINDOW);
@@ -157,6 +163,8 @@ pub struct RecvWindow {
     unreleased: u32,
     /// The window size we replenish back up to.
     initial: i32,
+    /// Announce once this fraction of the window has been released: 2 for half.
+    announce_at: i64,
 }
 
 impl RecvWindow {
@@ -165,6 +173,20 @@ impl RecvWindow {
             window: Window::new(initial),
             unreleased: 0,
             initial,
+            announce_at: 2,
+        }
+    }
+
+    /// A window many streams draw on, announced at an eighth instead of half.
+    ///
+    /// Credit that is released and not announced is credit nobody has. A stream
+    /// waiting at the threshold is about to cross it; here, streams that have
+    /// stopped can hold one half while the other half waits to be announced, and
+    /// everyone else on the connection waits with it.
+    pub const fn shared(initial: i32) -> Self {
+        RecvWindow {
+            announce_at: 8,
+            ..RecvWindow::new(initial)
         }
     }
 
@@ -178,6 +200,25 @@ impl RecvWindow {
         self.unreleased
     }
 
+    /// Whether less than half the window is taken up by octets that arrived and
+    /// have not been released.
+    pub const fn is_roomy(&self) -> bool {
+        let held = self.initial as i64 - self.window.available() as i64 - self.unreleased as i64;
+        held * 2 < self.initial as i64
+    }
+
+    /// Raise the window to `ceiling`, returning the extra credit to announce (0
+    /// once it is there). In one step, because every step costs a round trip.
+    pub fn grow(&mut self, ceiling: i32) -> u32 {
+        let extra = ceiling.saturating_sub(self.initial).max(0) as u32;
+        // `available` never exceeds `initial`, so this cannot pass `ceiling`.
+        if self.window.increase(extra).is_err() {
+            return 0;
+        }
+        self.initial += extra as i32;
+        extra
+    }
+
     /// Account for `len` octets of DATA arriving. `FLOW_CONTROL_ERROR` if the
     /// peer spent credit it did not have — the one flow-control violation we
     /// detect rather than commit.
@@ -188,13 +229,13 @@ impl RecvWindow {
     /// Note that `len` octets have been consumed, returning the WINDOW_UPDATE
     /// increment to send if enough has accumulated to be worth a frame.
     ///
-    /// The threshold is half the window: replenishing every octet would put a
+    /// The threshold is half the window ([`Self::shared`] aside): replenishing every octet would put a
     /// WINDOW_UPDATE on the wire per DATA frame, and waiting for the window to
     /// empty entirely would stall the peer for a round trip. Half keeps credit
     /// in flight while the peer is still spending it.
     pub fn release(&mut self, len: u32) -> Option<u32> {
         self.unreleased = self.unreleased.saturating_add(len);
-        if i64::from(self.unreleased) * 2 < i64::from(self.initial) {
+        if i64::from(self.unreleased) * self.announce_at < i64::from(self.initial) {
             return None;
         }
         let increment = std::mem::take(&mut self.unreleased);
@@ -343,6 +384,33 @@ mod tests {
         // No `release` call, so no increment and no restored credit.
         assert_eq!(r.unreleased(), 0);
         assert_eq!(r.available(), 0);
+    }
+
+    #[test]
+    fn a_window_grows_to_its_ceiling_and_stops() {
+        let mut r = RecvWindow::new(1000);
+        r.record(600).expect("credit");
+        assert_eq!(r.grow(3000), 2000);
+        assert_eq!(r.available(), 2400);
+        assert_eq!(r.grow(3000), 0);
+        assert_eq!(
+            r.release(600),
+            None,
+            "the threshold is half the grown window"
+        );
+        assert_eq!(RecvWindow::new(1000).grow(500), 0, "never shrinks");
+    }
+
+    #[test]
+    fn room_is_judged_by_what_is_held_not_by_what_is_unannounced() {
+        let mut r = RecvWindow::new(1000);
+        r.record(499).expect("credit");
+        assert!(r.is_roomy());
+        r.record(1).expect("credit");
+        assert!(!r.is_roomy());
+        // Released but below the threshold for a WINDOW_UPDATE: held by nobody.
+        assert_eq!(r.release(400), None);
+        assert!(r.is_roomy());
     }
 
     #[test]

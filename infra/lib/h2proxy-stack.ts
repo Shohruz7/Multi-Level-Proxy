@@ -118,7 +118,11 @@ export class H2ProxyStack extends Stack {
     // (docs/adr/0022). The same rule rules out `MachineImage.lookup`; the AL2023
     // helper below resolves through an SSM parameter at *deploy* time instead.
     const vpc = new ec2.Vpc(this, 'Vpc', {
-      maxAzs: bench ? 1 : 2,
+      // `-c zone=1` puts the bench in the region's second zone, to repeat a
+      // measurement on other hardware.
+      ...(bench
+        ? { availabilityZones: [this.availabilityZones[Number(this.node.tryGetContext('zone') ?? 0)]] }
+        : { maxAzs: 2 }),
       natGateways: 1,
       ipAddresses: ec2.IpAddresses.cidr('10.20.0.0/16'),
       subnetConfiguration: [

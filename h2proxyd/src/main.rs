@@ -39,10 +39,8 @@ use tracing::{info, warn};
 /// The deploy target is a static musl binary, and musl's allocator contends
 /// badly across threads — which is this workload exactly: a work-stealing
 /// runtime allocating per-frame buffers, per-stream state and channel messages
-/// on every core at once. Left off by default so ordinary builds and the test
-/// suite need no C toolchain; the number it is worth is in `bench/allocator.csv`
-/// rather than in this comment, because the ADR asked for a measurement and not
-/// an assumption.
+/// on every core at once. The image turns it on; ordinary builds and the test
+/// suite leave it off.
 #[cfg(feature = "jemalloc")]
 #[global_allocator]
 static ALLOCATOR: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;

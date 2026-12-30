@@ -19,7 +19,8 @@ access log. Their configurations are in bench/rivals/.
   kill     the last h2proxy build only, with one backend killed twice under
            KILL_RATE req/s: requests failed
 
-IMAGES names h2proxy builds to include, as name=image pairs.
+IMAGES names h2proxy builds to include, as name=image pairs. TUNED=1 adds a second
+HAProxy and a second Envoy, with the changes in TUNED below.
 """
 
 import base64
@@ -50,6 +51,31 @@ STEPS = [int(r) for r in os.environ.get(
 PHASES = os.environ.get("PHASES", "steady,ceiling,slow,burst,kill").split(",")
 KILL_RATE = int(os.environ.get("KILL_RATE", "20000"))
 FIRST_PORT = 8444
+# What someone tuning each rival for this load would try: (line, line with more).
+TUNED = {
+    "haproxy": [
+        ("    nbthread @THREADS@", "    nbthread @THREADS@\n    cpu-map auto:1/1-@THREADS@ @CPUS@\n"
+         "    tune.h2.be.max-concurrent-streams 200"),
+        ("pool-max-conn 64", "pool-max-conn 64 pool-low-conn 8")],
+    "envoy": [
+        # Fifty long connections land unevenly on the threads otherwise.
+        ("port_value: @PORT@ } }\n", "port_value: @PORT@ } }\n"
+         "      connection_balance_config: { exact_balance: {} }\n"
+         "      per_connection_buffer_limit_bytes: 262144\n"),
+        ("max_concurrent_streams: 256 }", "max_concurrent_streams: 256, "
+         "initial_stream_window_size: 262144, initial_connection_window_size: 1048576 }")],
+}
+
+
+def config(name):
+    """A rival's configuration file name and text, @THINGS@ still to fill in."""
+    kind, _, tuned = name.partition("-")
+    source = {"haproxy": "haproxy.cfg", "envoy": "envoy.yaml"}[kind]
+    text = (HERE / "rivals" / source).read_text()
+    for old, new in TUNED[kind] if tuned else []:
+        assert text.count(old) == 1, (name, old)
+        text = text.replace(old, new)
+    return f"{name}-{source}", text
 
 
 def shell(command):
@@ -64,8 +90,12 @@ class Rig:
 
     def __init__(self):
         images = dict(p.split("=", 1) for p in os.environ["IMAGES"].split(","))
-        self.names = [*images, "haproxy", "envoy"]
-        self.images = images | {"haproxy": HAPROXY, "envoy": ENVOY}
+        self.builds = list(images)
+        rivals = {"haproxy": HAPROXY, "envoy": ENVOY}
+        if os.environ.get("TUNED"):
+            rivals |= {f"{kind}-tuned": image for kind, image in rivals.items()}
+        self.names = [*images, *rivals]
+        self.images = images | rivals
         self.ports = {n: FIRST_PORT + i for i, n in enumerate(self.names)}
         if LOCAL:
             self.proxy = self.generator = shell
@@ -104,9 +134,10 @@ class Rig:
         endpoints = "\n".join(
             "              - endpoint: { address: { socket_address: "
             f"{{ address: {host}, port_value: {port} }} }} }}" for host, port in pairs)
-        for name, source in (("haproxy", "haproxy.cfg"), ("envoy", "envoy.yaml")):
-            text = (HERE / "rivals" / source).read_text()
+        for name in self.names[len(self.builds):]:
+            source, text = config(name)
             for key, value in {"THREADS": self.threads, "PORT": self.ports[name], "DIR": DIR,
+                               "CPUS": self.cpus,
                                "SERVERS": servers, "ENDPOINTS": endpoints}.items():
                 text = text.replace(f"@{key}@", str(value))
             packed = base64.b64encode(text.encode()).decode()
@@ -117,17 +148,17 @@ class Rig:
     def start(self, name):
         port = self.ports[name]
         flags, args = f"-v {DIR}:{DIR}:ro --user 0", ""
-        if name == "haproxy":
+        if name.startswith("haproxy"):
             # Not the image's entrypoint, which adds a master process: the CPU and
             # memory read below have to be the worker's.
             flags += " --entrypoint haproxy"
-            args = f"-db -f {DIR}/haproxy.cfg"
-        elif name == "envoy":
-            args = f"-c {DIR}/envoy.yaml --concurrency {self.threads} -l error"
+            args = f"-db -f {DIR}/{config(name)[0]}"
+        elif name.startswith("envoy"):
+            args = f"-c {DIR}/{config(name)[0]} --concurrency {self.threads} -l error"
         else:
             flags = (f"-e H2PROXYD_LISTEN=0.0.0.0:{port} -e H2PROXYD_METRICS=127.0.0.1:{port + 1000} "
                      f"-e H2PROXYD_UPSTREAMS={','.join(self.backends)} -e RUST_LOG=warn "
-                     f"-e H2PROXYD_GUARD_OBSERVE_ONLY=1")
+                     f"-e H2PROXYD_GUARD_OBSERVE_ONLY={os.environ.get('OBSERVE_ONLY', '1')}")
         self.proxy(f"docker rm -f cmp-{name} >/dev/null 2>&1; docker run -d --name cmp-{name} "
                    f"--network host --cpuset-cpus {self.cpus} --ulimit nofile=65536 "
                    f"{flags} {self.images[name]} {args} >/dev/null")
@@ -168,8 +199,8 @@ def self_test():
     assert [order(names, r)[0] for r in range(3)] == ["a", "a", "c"]
     assert all(sorted(order(names, r)) == names for r in range(6))
     assert middle([3, 1, 2]) == "2.00 (1.00-3.00)"
-    for source in ("haproxy.cfg", "envoy.yaml"):
-        assert "@PORT@" in (HERE / "rivals" / source).read_text()
+    for name in ("haproxy", "envoy", "haproxy-tuned", "envoy-tuned"):
+        assert "@PORT@" in config(name)[1]
     print("ok")
 
 
@@ -233,7 +264,7 @@ def main():
                         name, "--closed-loop", "--connections", 500, "--streams", 40,
                         "--duration", 4, "--warmup", 0))
         if "kill" in PHASES:
-            name = [n for n in rig.names if n not in ("haproxy", "envoy")][-1]
+            name = rig.builds[-1]
             rig.start(name)
             timers = [threading.Timer(at, rig.kill) for at in (10, 30)]
             for timer in timers:
