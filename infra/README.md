@@ -63,7 +63,8 @@ that never start.
 
 `-c bench=1` deploys the measurement layout: one zone, one proxy, two backends
 and the generator, 16 vCPUs in all. Leave it off for the two-zone layout (20
-vCPUs). Pass the same flag to every `cdk` command in a session.
+vCPUs). Add `-c zone=1` to put the measurement layout in the region's second zone. Pass
+the same flags to every `cdk` command in a session.
 
 ```sh
 # 0. Credentials, once. Never paste keys into a chat, including with an agent.

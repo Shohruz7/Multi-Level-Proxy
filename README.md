@@ -281,19 +281,19 @@ top of the sweep, so the limit is somewhere above it. Raw rows:
 
 ### Against HAProxy and Envoy
 
-The same `c7g.xlarge`, the same load, 4 threads each:
+The same `c7g.xlarge`, the same load, 4 threads each. Each rival ran in two
+configurations, stock and tuned, and each row shows the better one:
 
-| | h2proxy | h2proxy, jemalloc | HAProxy 3.2 | Envoy 1.36 |
-|---|---|---|---|---|
-| p99 at 40,000 req/s | 0.43 ms | **0.38 ms** | 0.40 ms | 6.16 ms |
-| CPU per request | 54.6 us | **37.8 us** | 48.3 us | 96.1 us |
-| Highest rate with p99 under 3 ms | 60,000 | **160,000** | 100,000 | under 30,000 |
-| Peak memory, 300 slow clients | **55 MiB** | 60 MiB | 59 MiB | 348 MiB |
-| Median time for a slow client to finish | 35.9 s | 35.8 s | 8.6 s | **4.1 s** |
+| | h2proxy | HAProxy 3.2 | Envoy 1.36 |
+|---|---|---|---|
+| p99 at 40,000 req/s | **0.40 ms** | 0.42 ms | 4.96 ms |
+| CPU per request | **38.4 us** | 48.4 us | 94.8 us |
+| Highest rate with p99 under 3 ms | **160,000** | 100,000 | under 40,000 |
+| Peak memory, 300 slow clients | 62 MiB | **59 MiB** | 330 MiB |
+| Median time for a slow client to finish | 6.1 s | 8.1 s | **4.1 s** |
 
-No proxy failed a request in these runs. As built by default, h2proxy loses to HAProxy on CPU and
-on the highest rate; built with jemalloc it leads both. Its median slow
-client waits longest, though HAProxy's slowest wait as long. Ranges, method and caveats are in
+No proxy failed a request in these runs. The p99 lead over HAProxy is too small to
+matter; the CPU and the highest rate are not. Ranges, method and caveats are in
 [RESULTS.md](Documentation/RESULTS.md#ec2-against-haproxy-and-envoy).
 
 Everything below was measured on a laptop, sharing its cores with the generator
@@ -331,12 +331,12 @@ of a connection and the cost of a stream separate rather than average. From
 ### Slow clients
 
 What backpressure is for: 300 clients each reading a 1 MiB response at 256 KiB/s,
-with about 275 MB promised and not yet delivered at the peak.
+with about 314 MB promised and not yet delivered at the peak.
 
 | | Held in the bridge | Process memory | Failed |
 |---|---|---|---|
-| As shipped | **1.8 MB** | **55 MiB** | 0 |
-| Flow-control windows too large to bind | 156 MB | 454 MiB | 0 |
+| As shipped | **2.1 MB** | **71 MiB** | 0 |
+| Flow-control windows too large to bind | 160 MB | 453 MiB | 0 |
 
 Medians of three alternating runs ([`bench/slow-clients.csv`](bench/slow-clients.csv)).
 
@@ -377,7 +377,7 @@ come from `h2load` at the client rather than from the proxy's own metrics.
 | Threshold headroom vs. legitimate traffic | 12.5x–20x, measured |
 | Throughput, before vs. after all of week 7 | 82,985 → 86,711 req/s, **no measurable cost** |
 | Flow-control windows, swept | defaults kept: 96% of the best bulk throughput at ~28% of the memory |
-| jemalloc vs musl's allocator, on the laptop | latency difference inside the noise, RSS **13× higher**. On Graviton it is [the other way round](#against-haproxy-and-envoy) |
+| jemalloc vs musl's allocator, on the laptop | latency difference inside the noise, RSS **13× higher**. On Graviton it more than doubled the highest rate, so the image now uses it, [with its arenas capped](docs/adr/0010-jemalloc-allocator.md) |
 
 The last row is the one that took discipline: the through-proxy baseline was
 captured *before* any week-7 code landed, because once the guard is in the frame

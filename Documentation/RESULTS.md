@@ -441,51 +441,74 @@ How to read it:
 
 ## EC2: against HAProxy and Envoy
 
-`bench/compare.py`, 2026-12-29, commit `5e75ea8`, on the same four machine types as
-the section above. Every proxy runs on the one `c7g.xlarge` with 4 threads and only
-the one under test gets traffic. All speak TLS 1.3 with one cipher to the client and
-h2c straight to both backends, not through the balancer, so these figures do not
-compare with the section above. Medians with ranges
+`bench/compare.py`, 2026-12-30, commit `081ced8`, on the same four machine types as
+the section above but in a second zone, `us-east-2b`. Every proxy runs on the one
+`c7g.xlarge` with 4 threads and only the one under test gets traffic. All speak TLS 1.3
+with one cipher to the client and h2c straight to both backends, not through the
+balancer, so these figures do not compare with the section above. h2proxy's abuse
+limits were **enforced**. Medians with ranges
 ([`bench/compare.csv`](../bench/compare.csv), [`bench/compare.txt`](../bench/compare.txt)).
-"jemalloc" is the same commit built with `FEATURES=jemalloc`.
 
-| | h2proxy | h2proxy, jemalloc | HAProxy 3.2 | Envoy 1.36 |
-|---|---|---|---|---|
-| p50 ms at 40,000 req/s | 0.28 (0.28-0.30) | **0.27** (0.26-0.27) | 0.29 (0.29-0.30) | 1.97 (1.86-3.57) |
-| p99 ms at 40,000 req/s | 0.43 (0.41-0.44) | **0.38** (0.37-0.39) | 0.40 (0.40-0.42) | 6.16 (5.61-31.94) |
-| CPU per request, us | 54.6 (54.0-59.7) | **37.8** (37.4-37.9) | 48.3 (47.8-48.4) | 96.1 (93.3-99.8) |
-| Highest rate with p99 under 3 ms, req/s | 60,000 (60,000-60,000) | **160,000** (160,000-180,000) | 100,000 (90,000-110,000) | 0 (0-30,000) |
-| Cold burst, 500 x 40 at once: req/s | 82,748 | **212,464** | 127,989 | 69,450 |
-| Peak memory, 300 slow clients, MiB | **55** (54-77) | 60 (60-64) | 59 (57-59) | 348 (348-349) |
-| Median time for a slow client to finish, s | 35.9 (33.6-36.1) | 35.8 (34.0-36.5) | 8.6 (7.4-9.6) | **4.1** (4.1-4.1) |
-| Failed requests, all of the above | 0 | 0 | 0 | 0 |
+"Before" is commit `5e75ea8` with jemalloc: the difference from "h2proxy" is the
+receive-window change ([ADR 0014](../docs/adr/0014-flow-control-windows.md)) and the
+arena cap ([ADR 0010](../docs/adr/0010-jemalloc-allocator.md)).
+
+| | h2proxy | Before | HAProxy | HAProxy, tuned | Envoy | Envoy, tuned |
+|---|---|---|---|---|---|---|
+| p50 ms at 40,000 req/s | 0.28 (0.27-0.29) | 0.29 (0.27-0.29) | 0.31 (0.31-0.31) | 0.31 (0.30-0.31) | 2.16 (1.49-5.03) | 2.17 (2.01-2.34) |
+| p99 ms at 40,000 req/s | 0.40 (0.39-0.40) | 0.40 (0.38-0.40) | 0.42 (0.42-0.42) | 0.42 (0.41-0.42) | 9.68 (8.24-10.40) | 4.96 (4.19-5.42) |
+| CPU per request, us | 38.4 (38.2-38.6) | 37.8 (37.6-37.9) | 48.4 (48.2-48.6) | 48.8 (48.0-49.8) | 94.8 (88.4-98.3) | 99.6 (99.5-99.6) |
+| Highest rate with p99 under 3 ms, req/s | 160,000 (160,000-160,000) | 160,000 (160,000-180,000) | 100,000 (60,000-100,000) | 100,000 (100,000-100,000) | 0 (0-0) | 0 (0-0) |
+| Cold burst, 500 x 40 at once: req/s | 247,319 (207,394-247,642) | 207,218 (201,768-252,801) | 126,154 (124,715-127,132) | 127,562 (125,082-129,410) | 68,769 (68,454-69,172) | 69,021 (68,871-69,066) |
+| Peak memory, 300 slow clients, MiB | 62 (61-64) | 62 (59-83) | 59 (57-60) | 79 (78-80) | 348 (347-348) | 330 (330-330) |
+| Median time for a slow client to finish, s | **6.1** (5.6-6.3) | 35.8 (33.1-36.4) | 9.3 (8.8-9.3) | 8.1 (7.5-9.2) | **4.1** (4.1-4.1) | **4.1** (4.1-4.1) |
+| Slowest 1% of slow clients, s | 7.1 (7.0-8.0) | 37.5 (37.1-38.0) | 39.6 (39.3-41.4) | 25.0 (24.3-25.4) | 4.3 (4.3-4.3) | 4.7 (4.7-4.7) |
+| Failed requests, all of the above | 0 | 0 | 0 | 0 | 0 | 0 |
 
 Five alternating 20 s runs for the first three rows, three rounds for the rest. One
-backend was also killed twice under 20,000 req/s, for the jemalloc build only:
-1,000,000 of 1,000,000 requests succeeded, with 13 retries and 2 ejections.
+backend was also killed twice under 20,000 req/s: 1,000,000 of 1,000,000 requests
+succeeded, with 14 retries and 2 ejections. That run used the build without the arena
+cap, which is otherwise the same code.
 
 How to read it:
 
-- **As shipped, h2proxy loses to HAProxy** on CPU per request and by a wide margin on
-  the highest rate. The allocator is the difference: with jemalloc it leads both.
-  [ADR 0010](../docs/adr/0010-jemalloc-allocator.md) has what that overturns.
-- **Slow clients wait for the memory bound.** Each could have read its 1 MiB in 4 s.
-  Envoy buffers and lets them; h2proxy holds a sixth of the memory and takes nine
-  times as long, because four slow readers fill an upstream connection's window
-  ([Slow clients](#slow-clients-what-the-bound-is-worth) has the measurement and the
-  settings that change it). HAProxy holds as little and its median is a quarter of
-  h2proxy's, but its slowest 1% take just as long: 34-40 s against 37-38 s.
-- **The jemalloc build's highest rate comes from a second sweep**, because the first
-  stopped at 120,000 with it still inside the limit
-  ([`bench/compare-ceiling.csv`](../bench/compare-ceiling.csv)). The generator said it
-  kept its schedule in every run that counts as sustained. That sweep starts at 120,000,
-  which overloads the other two; Envoy left requests unfinished there.
-- **Envoy's 0 is a median.** It passed 3 ms at the lowest rate offered, 30,000, in two
-  rounds of three. A trial at 60,000 overloaded it, which is why the latency rows use
-  40,000. Its configuration, like HAProxy's, is ours
-  ([`bench/rivals/`](../bench/rivals/)), and someone who knows it well may do better.
-- **One session, one zone, 1 KiB responses, 50 connections**, and the abuse guard in
-  observe-only mode.
+- **Slow clients finish six times sooner than before for the same memory.** Envoy is
+  still faster, for five times the memory.
+- **The change costs about 2% more CPU per request**, and more on single large downloads
+  over a slower link ([Slow clients](#slow-clients-what-the-bound-is-worth)).
+- **Tuning helped where it was aimed and moved little else.** HAProxy's gets its slowest
+  1% of slow clients done in 25 s rather than 40; Envoy's halves its p99. Both
+  configurations are ours ([`bench/rivals/`](../bench/rivals/), `TUNED` in `compare.py`),
+  and someone who knows either well may do better.
+- **Envoy's 0** means it passed 3 ms at the lowest rate offered, 40,000, in every round.
+- **The arena cap costs nothing measurable here.** The same commit without it is in the
+  CSV as `uncapped`, and every range overlaps. One 4 s trial before this run did show a
+  p99 of 27 ms for the capped build; none of the five 20 s runs repeated it.
+- **The first session agrees.** On 2026-12-29 in `us-east-2a`, observing the abuse limits
+  only, the "Before" build measured 0.38 ms, 37.8 us and 160,000 req/s, HAProxy 0.40 ms,
+  48.3 us and 100,000. It also ran h2proxy on musl's own allocator: 0.43 ms, 54.6 us and
+  60,000, which is why the image no longer uses it
+  ([`bench/compare-2026-12-29.csv`](../bench/compare-2026-12-29.csv),
+  [`bench/compare-ceiling.csv`](../bench/compare-ceiling.csv)).
+- **1 KiB responses, 50 connections**, except in the slow-client rows. The limits were
+  enforced against normal traffic only: that they stop an attack is measured on a laptop,
+  not here.
+
+### Through the public balancer
+
+The deployed proxy at 40,000 req/s, straight to its address and through the edge load
+balancer's private address, six alternating 20 s runs each
+([`bench/balancer.csv`](../bench/balancer.csv)):
+
+| | p50 ms | p99 ms | Failed |
+|---|---|---|---|
+| Straight to the proxy | 0.46 (0.45-0.47) | 0.96 (0.66-1.41) | 0 |
+| Through the balancer | 0.58 (0.57-0.59) | 1.71 (0.87-1.91) | 0 |
+
+The balancer adds 0.12 ms at the median. The p99 ranges overlap, so the 0.75 ms between
+those medians is an indication, not a measurement; three earlier runs each were noisier
+still (up to 4 ms on both paths). Traffic stayed inside the VPC: nothing here crossed the
+internet.
 
 ## Throughput profile — the curve
 
@@ -708,26 +731,29 @@ it has started receiving, less what has arrived. 300 clients read 1 MiB each at
 
 | Windows (connection / stream) | Owed to clients at peak | Held in the bridge | Peak RSS | p50 time to finish |
 |---|---|---|---|---|
-| 1 MiB / 256 KiB, **as shipped** | 276 MB (210-290) | 1.8 MB (0.9-1.8) | **55 MiB** (54-58) | **49 s** (48-59) |
-| 1 MiB / 64 KiB | 245 MB (210-314) | 1.7 MB (1.0-1.9) | 57 MiB (52-57) | 4.9 s (4.5-5.1) |
-| 1 GiB / 4 MiB, never binds | 304 MB (293-314) | 156 MB (156-158) | **454 MiB** (453-459) | 4.5 s (4.5-4.5) |
+| 1 MiB / 64 KiB growing to 256 KiB, **as shipped** | 314 MB (314-314) | 2.1 MB (2.1-2.1) | **71 MiB** (71-72) | **7.2 s** (7.0-7.4) |
+| 1 MiB / 64 KiB | 314 MB (314-314) | 2.1 MB (2.0-2.1) | 61 MiB (60-62) | 4.3 s (4.3-4.3) |
+| 1 GiB / 4 MiB, never binds | 312 MB (311-314) | 160 MB (158-161) | **453 MiB** (452-453) | 4.5 s (4.5-4.5) |
 
-**The shipped setting is ten times slower here than 64 KiB, and is kept anyway.** A
-1 MiB connection window holds four full 256 KiB streams, so four slow readers per
-upstream connection block everyone sharing it. A 64 KiB stream window lets sixteen
-progress for the same memory, but it caps every download. One stream of 1 MiB
-bodies, client window 4 MiB, median MB/s of three runs in a Linux container:
+**This was 49 s until 2026-12-30.** Every response had a 256 KiB window from the start, so
+four slow readers filled an upstream connection's 1 MiB and everyone sharing it waited.
+Now a response starts at 64 KiB and grows to 256 KiB when its client keeps up and the
+connection has room, and freed connection credit is returned at an eighth of the window
+rather than half ([ADR 0014](../docs/adr/0014-flow-control-windows.md)).
 
-| Stream window | 0.2 ms round trip | 1 ms round trip |
+**It costs large downloads over a slower link.** 1 MiB bodies, median MB/s in Linux
+containers, before and after:
+
+| | No added delay | 1 ms added |
 |---|---|---|
-| 64 KiB | 189 | 38 |
-| 128 KiB | 318 | 69 |
-| 256 KiB, **as shipped** | **436** | **115** |
+| 1 stream | 839 → 821 | 108 → 93 |
+| 32 streams | 1,019 → 1,074 | 626 → 533 |
 
-With 32 streams in parallel the three are within 10% of each other. Set
-`H2PROXYD_STREAM_WINDOW=65536` where slow clients matter more than single downloads.
+At 1 ms that is about 15% either way: each response waits a round trip for the rest of its
+window. A fixed 64 KiB window (`H2PROXYD_STREAM_WINDOW=65536`) is quicker still for slow
+clients, but it held a single download to 38 MB/s at 1 ms in an earlier run, against 115 at 256 KiB.
 
-The other way out keeps downloads fast and pays in memory instead: with
+Before the change, the other way out was to pay in memory: with
 `H2PROXYD_CONN_WINDOW=4194304` the same clients finished in 17 s rather than 60 s, at
 68 MiB peak rather than 52 (one run each, in a Linux container).
 
@@ -812,11 +838,11 @@ noise, and quoting it would be dressing up a coin toss.
 Deferred since July with the instruction "report the number, don't assume the
 win". The number is in
 [ADR 0010](../docs/adr/0010-jemalloc-allocator.md#the-measurement-2026-08-09--and-the-verdict);
-the summary is that **jemalloc is not enabled**.
+the summary at the time was that **jemalloc is not enabled**.
 
 > **Overtaken on 2026-12-29.** On Graviton under real load it costs 1 MiB and more than
 > doubles the highest rate: see [EC2 against HAProxy and Envoy](#ec2-against-haproxy-and-envoy).
-> What follows is the laptop measurement as it was taken.
+> Since 2026-12-30 the image uses it, with its arenas capped at four. What follows is the laptop measurement as it was taken.
 
 | | system (musl) | jemalloc |
 |---|---|---|

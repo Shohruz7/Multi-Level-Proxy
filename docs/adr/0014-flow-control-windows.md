@@ -82,3 +82,33 @@ Immediate replenishment (WINDOW_UPDATE as each DATA frame is decoded). Simpler
 and marginally faster, and the window arithmetic would still be exercised. It
 was rejected because it leaves nothing to withhold: week 6's slow-client memory
 bound would need the release path rebuilt rather than delayed.
+
+## Amendment (2026-12-30): a response earns its window
+
+"Per-stream windows only decide how that one budget is shared" was true and
+underrated. Four stalled readers at 256 KiB each held a whole connection window, and
+everyone else on that upstream connection waited for them. Two changes:
+
+- **Start at 64 KiB, grow to 256 KiB.** Backends are told `STREAM_START_WINDOW`. When a
+  stream's credit is next due and less than half the connection window is held, the
+  stream is raised to `stream_window` in one step. A client that does not read never
+  triggers it, so sixteen stalled readers fit where four did.
+- **Announce connection credit at an eighth, not half.** Up to half the window could be
+  free and unannounced while the backend sat at zero. Without this the first change did
+  not clear the stall.
+
+The connection window is still the memory bound, and it is still 1 MiB.
+
+| | Before | After |
+|---|---|---|
+| 300 slow clients on Graviton, median to finish | 35.8 s | **6.1 s** |
+| Peak RSS while they do | 62 MiB | 62 MiB |
+| One 1 MiB download at a time, 1 ms round trip | 108 MB/s | 93 MB/s |
+
+The last row is the price: a round trip per response to earn the rest of the window.
+Doubling the window step by step was tried first and cost large downloads more.
+Announcing at a quarter instead of an eighth recovered the 32-stream download speed,
+but left slow clients at 19.6 s rather than 7.4 s on the laptop.
+
+Sixteen or more stalled readers on one connection still block it; the bound guarantees
+that. `backpressure.rs` holds six stalled readers and checks that a seventh is served.

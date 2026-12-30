@@ -175,3 +175,11 @@ put back as it was. **Why** AWS refuses the login session is still unknown.
 So `h2proxy-tester` exists, in a stack of its own because it outlives the other two.
 A role that can send a shell command is root on whatever it can reach, so it reaches
 only instances tagged `project=h2proxy`, and a template test holds it to that.
+
+## Amendment (2026-12-30): what is still untested
+
+`-c zone=1` moved the bench layout to a second zone, where the results agreed with the
+first, and traffic went through the edge balancer with the abuse limits enforced
+([RESULTS.md](../../Documentation/RESULTS.md#ec2-against-haproxy-and-envoy)). Still
+untested: the two-zone layout, which needs 20 vCPUs, and the limits against an attack
+on AWS.

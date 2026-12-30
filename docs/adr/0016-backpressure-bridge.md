@@ -65,7 +65,8 @@ deterministic, and a flaky test proves nothing about a protocol.
   would leak the same way.
 - **A slow client costs one stream, not a connection.** The withheld credit is
   per stream and per upstream connection; other streams keep their share of the
-  connection window.
+  connection window. (Four slow clients did cost the connection until 2026-12-30; it now
+  takes sixteen. See the amendment to [0014](0014-flow-control-windows.md).)
 - **The bridge is four lines of forwarding.** `Service::released` → `Released`;
   `BodyAccepted` → `release`. No buffer, no watermark, no timer. That is the
   argument for having built the window accounting properly in week 5.

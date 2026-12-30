@@ -22,7 +22,8 @@ different ways.
 | `calibrate.sh` | `calibrate` | Measures the abuse thresholds against legitimate traffic; fails under 10× headroom. |
 | `attack.sh` | `attack` | Rapid Reset and a backend kill, each against a control run. |
 | `ec2.py` | `ec2` | The deployed run: steps the offered rate to choose one, then alternates proxy and direct runs at it. Promotes `ec2.csv` and `ec2.txt`. |
-| `compare.py` | — | h2proxy against HAProxy and Envoy on one machine: latency and CPU per request, highest sustained rate, memory with slow clients, and cold bursts. Configs in `rivals/`. Promotes `compare.csv` and `compare.txt` from a deployed run. The committed one used `RATE=40000 STEPS=30000,...,120000`; `compare-ceiling.csv` is the jemalloc build alone past that, `PHASES=ceiling STEPS=120000,...,180000`. |
+| `compare.py` | — | h2proxy against HAProxy and Envoy on one machine: latency and CPU per request, highest sustained rate, memory with slow clients, and cold bursts. Configs in `rivals/`. Promotes `compare.csv` and `compare.txt` from a deployed run. `TUNED=1` adds a tuned configuration of each rival and `OBSERVE_ONLY=0` enforces the abuse limits. The committed run used both, with `RATE=40000 STEPS=40000,...,200000`. `compare-2026-12-29.csv` and `compare-ceiling.csv` are the session before it. |
+| `balancer.csv` | — | The deployed proxy straight and through the edge balancer, alternating `loadgen --rate 40000 --connections 50 --duration 20` from the generator host. No script. |
 | `claims.py` | `claims` | Failures in a cold burst against an earlier commit, closed and open loop, and what the proxy holds for clients that read slowly. Promotes `overload.csv`, `overload-open.csv` and `slow-clients.csv`. |
 | `soak.sh` | `soak` | Five minutes with a backend dying every 30 s; fails if anything that must stay flat grew. |
 

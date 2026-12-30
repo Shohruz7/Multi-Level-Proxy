@@ -1,7 +1,8 @@
 # ADR 0010 — Allocator: swap in jemalloc for benchmark/production builds
 
-Status: **superseded by its own measurement (2026-08-09)** — implemented, measured,
-**not enabled**. Original decision below, verdict at the bottom.
+Status: **enabled in the image since 2026-12-30**, with its arenas capped at four.
+Rejected on a laptop measurement (2026-08-09), reversed by one on Graviton
+(2026-12-29); both are below.
 · Date: 2026-07-04 · Design doc: §9.2, §10.5
 
 ## Context
@@ -135,6 +136,24 @@ None of the CPU, p99 or rate ranges overlap. The 13x memory cost that decided th
 first verdict did not appear: that was a 10-core laptop, this is 4 cores, and
 jemalloc sizes its arenas by core count, which is the likely reason but was not tested.
 
-**On this evidence jemalloc should be the default for the deployed image.** The
-default has not been changed yet; the memory cost on machines with many cores should
-be measured, or the arena count capped, when it is.
+**On this evidence jemalloc should be the default for the deployed image**, once its
+memory on machines with many cores has been measured or its arenas capped.
+
+## Amendment (2026-12-30): on by default, four arenas
+
+On a 10-core laptop at 20,000 req/s, in the image's own container:
+
+| | Peak RSS | CPU per request |
+|---|---|---|
+| musl's allocator | 6.8 MiB | 38.0 us |
+| jemalloc, its own default | 62 MiB | 36.7 us |
+| jemalloc, `narenas:4` | **32.9 MiB** | 37.0 us |
+| jemalloc, `narenas:2` | 22.0 MiB | 36.8 us |
+
+So the arena count is what the 13x was. The `Dockerfile` builds h2proxyd with jemalloc
+and sets `_RJEM_MALLOC_CONF=narenas:4`; `--build-arg FEATURES=` gives musl's allocator
+back. On the 4-core Graviton the cap changed nothing measurable: 160,000 req/s and
+0.40 ms p99 with it, 160,000 and 0.39 without
+([RESULTS.md](../../Documentation/RESULTS.md#ec2-against-haproxy-and-envoy)). Four
+was not tested under heavy load on more than four cores; override the variable there
+if CPU per request climbs. A plain `cargo build` still uses the system allocator.

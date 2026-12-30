@@ -1,75 +1,90 @@
 {
-  "generator": "i-03c0caf66efcc93c7",
-  "proxy_id": "i-055d30e8d6a5bbeb3",
-  "proxy": "https://10.20.5.205:8443/",
-  "direct": "http://H2Prox-Backe-IMfBEUKs172g-e1af946c21256873.elb.us-east-2.amazonaws.com:8080/",
-  "metrics": "http://10.20.5.205:9090/metrics",
+  "generator": "i-0aa889b2972d2c675",
+  "proxy_id": "i-0d2b46a8b848f9151",
+  "proxy": "https://10.20.12.101:8443/",
+  "direct": "http://H2Prox-Backe-QtOnhyNDA5Ci-ea9c00d3820514b1.elb.us-east-2.amazonaws.com:8080/",
+  "metrics": "http://10.20.12.101:9090/metrics",
   "backends": [
     {
-      "id": "i-0fa36508bb945cf1f",
-      "ip": "10.20.27.96"
+      "id": "i-025bde5154fa4f423",
+      "ip": "10.20.24.115"
     },
     {
-      "id": "i-0c115d1ae58d05aeb",
-      "ip": "10.20.23.15"
+      "id": "i-0fc24ada31052ad0f",
+      "ip": "10.20.24.135"
     }
   ],
-  "commit": "5e75ea85213a",
+  "commit": "081ced87ab78",
   "hosts": [
     {
       "name": "H2ProxyStack/Backends",
       "type": "c7g.large",
-      "zone": "us-east-2a",
+      "zone": "us-east-2b",
       "ami": "ami-05a4e017ccfa5a848"
     },
     {
       "name": "H2ProxyStack/Backends",
       "type": "c7g.large",
-      "zone": "us-east-2a",
+      "zone": "us-east-2b",
       "ami": "ami-05a4e017ccfa5a848"
     },
     {
       "name": "H2ProxyStack/LoadGen",
       "type": "c7g.2xlarge",
-      "zone": "us-east-2a",
+      "zone": "us-east-2b",
       "ami": "ami-05a4e017ccfa5a848"
     },
     {
       "name": "H2ProxyStack/Proxies",
       "type": "c7g.xlarge",
-      "zone": "us-east-2a",
+      "zone": "us-east-2b",
       "ami": "ami-05a4e017ccfa5a848"
     }
   ],
-  "started": "2026-12-30T00:53:06+00:00",
+  "started": "2026-12-30T04:52:32+00:00",
   "images": {
-    "h2proxy": "h2proxyd:5e75ea85213a",
-    "h2proxy-je": "h2proxyd:5e75ea85213a-je",
+    "before": "<registry>/h2proxy:before-je",
+    "h2proxy": "<registry>/h2proxy:081ced87ab78",
+    "uncapped": "<registry>/h2proxy:081ced87ab78-uncapped",
     "haproxy": "haproxy:3.2-alpine",
-    "envoy": "envoyproxy/envoy:distroless-v1.36-latest"
+    "envoy": "envoyproxy/envoy:distroless-v1.36-latest",
+    "haproxy-tuned": "haproxy:3.2-alpine",
+    "envoy-tuned": "envoyproxy/envoy:distroless-v1.36-latest"
   },
   "threads": 4
 }
 
 steady: median (range)
-  h2proxy            p50 0.28 (0.28-0.30) p99 0.43 (0.41-0.44) ms, CPU 54.6 (54.0-59.7) us/req, RSS 10 (7-11) MiB, failed or unfinished 0
-  h2proxy-je         p50 0.27 (0.26-0.27) p99 0.38 (0.37-0.39) ms, CPU 37.8 (37.4-37.9) us/req, RSS 11 (10-12) MiB, failed or unfinished 0
-  haproxy            p50 0.29 (0.29-0.30) p99 0.40 (0.40-0.42) ms, CPU 48.3 (47.8-48.4) us/req, RSS 34 (33-35) MiB, failed or unfinished 0
-  envoy              p50 1.97 (1.86-3.57) p99 6.16 (5.61-31.94) ms, CPU 96.1 (93.3-99.8) us/req, RSS 75 (73-78) MiB, failed or unfinished 0
+  before             p50 0.29 (0.27-0.29) p99 0.40 (0.38-0.40) ms, CPU 37.8 (37.6-37.9) us/req, RSS 11 (10-12) MiB, failed or unfinished 0
+  h2proxy            p50 0.28 (0.27-0.29) p99 0.40 (0.39-0.40) ms, CPU 38.4 (38.2-38.6) us/req, RSS 11 (10-12) MiB, failed or unfinished 0
+  uncapped           p50 0.28 (0.27-0.28) p99 0.39 (0.39-0.39) ms, CPU 38.4 (38.3-38.5) us/req, RSS 11 (10-12) MiB, failed or unfinished 0
+  haproxy            p50 0.31 (0.31-0.31) p99 0.42 (0.42-0.42) ms, CPU 48.4 (48.2-48.6) us/req, RSS 34 (33-35) MiB, failed or unfinished 0
+  envoy              p50 2.16 (1.49-5.03) p99 9.68 (8.24-10.40) ms, CPU 94.8 (88.4-98.3) us/req, RSS 73 (71-76) MiB, failed or unfinished 0
+  haproxy-tuned      p50 0.31 (0.30-0.31) p99 0.42 (0.41-0.42) ms, CPU 48.8 (48.0-49.8) us/req, RSS 34 (33-35) MiB, failed or unfinished 0
+  envoy-tuned        p50 2.17 (2.01-2.34) p99 4.96 (4.19-5.42) ms, CPU 99.6 (99.5-99.6) us/req, RSS 74 (73-74) MiB, failed or unfinished 0
 ceiling: median (range)
-  h2proxy            sustained 60000 (60000-60000) req/s, failed or unfinished n/a
-  h2proxy-je         sustained 120000 (120000-120000) req/s, failed or unfinished n/a
-  haproxy            sustained 100000 (90000-110000) req/s, failed or unfinished n/a
-  envoy              sustained 0 (0-30000) req/s, failed or unfinished n/a
+  before             sustained 160000 (160000-180000) req/s, failed or unfinished n/a
+  h2proxy            sustained 160000 (160000-160000) req/s, failed or unfinished n/a
+  uncapped           sustained 160000 (160000-180000) req/s, failed or unfinished n/a
+  haproxy            sustained 100000 (60000-100000) req/s, failed or unfinished n/a
+  envoy              sustained 0 (0-0) req/s, failed or unfinished n/a
+  haproxy-tuned      sustained 100000 (100000-100000) req/s, failed or unfinished n/a
+  envoy-tuned        sustained 0 (0-0) req/s, failed or unfinished n/a
 slow: median (range)
-  h2proxy            peak RSS 55 (54-77) MiB, p50 to finish 35.9 (33.6-36.1) s, owed 314 (314-314) MB, failed or unfinished 0
-  h2proxy-je         peak RSS 60 (60-64) MiB, p50 to finish 35.8 (34.0-36.5) s, owed 314 (314-314) MB, failed or unfinished 0
-  haproxy            peak RSS 59 (57-59) MiB, p50 to finish 8.6 (7.4-9.6) s, owed 283 (278-287) MB, failed or unfinished 0
-  envoy              peak RSS 348 (348-349) MiB, p50 to finish 4.1 (4.1-4.1) s, owed 311 (311-311) MB, failed or unfinished 0
+  before             peak RSS 62 (59-83) MiB, p50 to finish 35.8 (33.1-36.4) s, owed 314 (314-314) MB, failed or unfinished 0
+  h2proxy            peak RSS 62 (61-64) MiB, p50 to finish 6.1 (5.6-6.3) s, owed 314 (314-314) MB, failed or unfinished 0
+  uncapped           peak RSS 60 (60-66) MiB, p50 to finish 6.0 (5.4-6.2) s, owed 314 (314-314) MB, failed or unfinished 0
+  haproxy            peak RSS 59 (57-60) MiB, p50 to finish 9.3 (8.8-9.3) s, owed 293 (282-309) MB, failed or unfinished 0
+  envoy              peak RSS 348 (347-348) MiB, p50 to finish 4.1 (4.1-4.1) s, owed 311 (311-311) MB, failed or unfinished 0
+  haproxy-tuned      peak RSS 79 (78-80) MiB, p50 to finish 8.1 (7.5-9.2) s, owed 310 (309-310) MB, failed or unfinished 0
+  envoy-tuned        peak RSS 330 (330-330) MiB, p50 to finish 4.1 (4.1-4.1) s, owed 311 (311-311) MB, failed or unfinished 0
 burst: median (range)
-  h2proxy            failed per run 0 (0-0), req/s 82748 (82095-85171), failed or unfinished 0
-  h2proxy-je         failed per run 0 (0-0), req/s 212464 (209162-258408), failed or unfinished 0
-  haproxy            failed per run 0 (0-0), req/s 127989 (127700-130480), failed or unfinished 0
-  envoy              failed per run 0 (0-0), req/s 69450 (69193-70131), failed or unfinished 0
+  before             failed per run 0 (0-0), req/s 207218 (201768-252801), failed or unfinished 0
+  h2proxy            failed per run 0 (0-0), req/s 247319 (207394-247642), failed or unfinished 0
+  uncapped           failed per run 0 (0-0), req/s 227799 (217562-255711), failed or unfinished 0
+  haproxy            failed per run 0 (0-0), req/s 126154 (124715-127132), failed or unfinished 0
+  envoy              failed per run 0 (0-0), req/s 68769 (68454-69172), failed or unfinished 0
+  haproxy-tuned      failed per run 0 (0-0), req/s 127562 (125082-129410), failed or unfinished 0
+  envoy-tuned        failed per run 0 (0-0), req/s 69021 (68871-69066), failed or unfinished 0
 kill: median (range)
-  h2proxy-je         1000000 completed, p99 0.335 ms, 13 retries, 2 ejections, failed or unfinished 0
+  uncapped           1000000 completed, p99 0.358 ms, 14 retries, 2 ejections, failed or unfinished 0

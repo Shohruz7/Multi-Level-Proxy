@@ -154,7 +154,7 @@ class Rig:
             flags += " --entrypoint haproxy"
             args = f"-db -f {DIR}/{config(name)[0]}"
         elif name.startswith("envoy"):
-            args = f"-c {DIR}/{config(name)[0]} --concurrency {self.threads} -l error"
+            args = f"-c {DIR}/{config(name)[0]} --concurrency {self.threads} -l error --disable-hot-restart"
         else:
             flags = (f"-e H2PROXYD_LISTEN=0.0.0.0:{port} -e H2PROXYD_METRICS=127.0.0.1:{port + 1000} "
                      f"-e H2PROXYD_UPSTREAMS={','.join(self.backends)} -e RUST_LOG=warn "
