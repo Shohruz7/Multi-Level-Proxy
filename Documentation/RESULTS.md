@@ -370,6 +370,9 @@ which is exactly where a p99 gets quoted.
 
 > ## Correction (2026-08-11): the knee below is the harness's, not the proxy's
 >
+> *The tables this refers to have since been replaced by the current
+> `bench/curve.csv`; the text is kept as history.*
+>
 > The table in the next section reports a knee at 25,000 req/s and attributes the
 > collapse past it to the proxy's admission limit. **That attribution is wrong**,
 > and it was caught while building a chart to compare the two methodologies.
@@ -432,8 +435,8 @@ How to read it:
 - **"Direct" has no TLS**, because the backends speak h2c. The difference is the
   proxy and TLS termination together.
 - **This is not the proxy's limit.** Every step of the sweep was sustained,
-  including the last, so the knee was not found. p99 rises faster from 50k to 60k
-  than before it, which suggests it is not far off.
+  including the last, so the knee was not found. A later build sustained 160,000
+  req/s in the comparison below.
 - **The edge load balancer is not in the path.** The generator calls the proxy's
   private address. Both arms cross the internal balancer in front of the backends.
 - **One session, one zone, one set of machines.** It measures small responses at
@@ -517,53 +520,25 @@ steady state per step after a 3 s warm-up. `just curve` → `bench/curve.csv`.
 
 ![delivered rate and p99 against offered load](../bench/curve.svg)
 
-| Offered req/s | Delivered | p50 ms | p99 ms | p99 uncorrected | Generator lag p99 | Streams live at proxy |
+| Offered req/s | Delivered | p50 ms | p99 ms | p99 uncorrected | Generator lag p99 | Peak streams at proxy |
 |---:|---:|---:|---:|---:|---:|---:|
-| 2,000 | 2,000 | 0.275 | 0.455 | 0.345 | 0.123 | 1 |
-| 5,000 | 5,000 | 0.149 | 0.193 | 0.139 | 0.061 | 0 |
-| 10,000 | 10,000 | 0.127 | 0.297 | 0.254 | 0.050 | 1 |
-| 15,000 | 15,000 | 0.149 | 0.414 | 0.369 | 0.062 | 1 |
-| 20,000 | 20,000 | 0.158 | 0.785 | 0.665 | 0.087 | 3 |
-| **25,000** | **25,000** | **0.542** | **2.045** | 2.023 | 0.060 | 16 |
-| 30,000 | 30,000 | 370.400 | 434.323 | 434.303 | 6.004 | 11,106 |
-| 40,000 | 40,000 | 315.359 | 332.656 | 332.624 | 0.114 | 11,190 |
-| 50,000 | 50,000 | 256.944 | 278.606 | 278.582 | 0.187 | 11,205 |
+| 2,000 | 2,000 | 0.463 | 0.590 | 0.372 | 0.234 | 16 |
+| 5,000 | 5,000 | 0.178 | 0.287 | 0.198 | 0.094 | 40 |
+| 10,000 | 10,000 | 0.143 | 0.178 | 0.134 | 0.051 | 90 |
+| 15,000 | 15,000 | 0.142 | 0.229 | 0.192 | 0.045 | 129 |
+| **20,000** | **20,000** | **0.152** | **0.372** | 0.338 | 0.048 | 193 |
+| 25,000 | 25,000 | 15.646 | 18.956 | 18.931 | 0.050 | 298 |
+| 30,000 | 30,000 | 246.926 | 295.560 | 292.936 | 22.498 | 6,599 |
+| 40,000 | 40,000 | 205.883 | 257.825 | 226.125 | 53.448 | 6,636 |
+| 50,000 | 50,000 | 182.776 | 310.309 | 182.611 | 146.472 | 6,555 |
 
-**Zero failed requests at every step.** The headline: **25,000 req/s at a
-corrected p99 of 2.0 ms**, which is the project's stated sub-3 ms target. One
-step further costs a factor of 200 in latency.
+**Zero failed requests at every step.** The knee is at **20,000 req/s with a
+corrected p99 of 0.372 ms**. Past it the proxy queues rather than sheds, so
+delivered rate keeps tracking offered rate while latency climbs.
 
-### Three things in that table are worth explaining
-
-**Delivered rate never stops tracking offered rate — even at twice the knee.**
-The proxy does not shed load past saturation; it *queues*. That is why the knee
-above is defined by the latency target rather than by throughput falling off: a
-knee read from the throughput column alone would sit at the right-hand edge of a
-chart whose entire right half is unusable.
-
-**The streams-live column explains the cliff, and it is the admission limit.**
-50 connections × `MAX_CONCURRENT_STREAMS` of 256 = **12,800** admissible streams.
-Past the knee the live-stream count pins near that ceiling and stays there. Once
-concurrency is capped, Little's law runs backwards — latency becomes
-*ceiling ÷ throughput*:
-
-| Offered | Ceiling ÷ rate | Measured p50 |
-|---:|---:|---:|
-| 30,000 | 12,800 / 30,000 = 427 ms | 370 ms |
-| 40,000 | 12,800 / 40,000 = 320 ms | 315 ms |
-| 50,000 | 12,800 / 50,000 = 256 ms | 257 ms |
-
-Which is also why p50 *falls* as the offered rate rises above the knee — the
-one genuinely counter-intuitive number here, and not noise. Requests wait for a
-stream slot, and more offered load does not make the wait longer; it makes each
-slot turn over faster.
-
-**The correction is small in this setup, and saying so is the point.** Between
-0.02 and 0.13 ms below the knee. That is the generator's own queueing, which a
-closed-loop tool would have silently subtracted. The larger effect of a closed
-loop is not visible as a delta at all: a closed loop cannot offer 30,000 req/s
-to a proxy that is only comfortable at 25,000, so it would never have produced
-the bottom three rows — the ones that show what saturation actually costs.
+The correction is between 0.03 and 0.22 ms up to the knee. In the last rows the
+generator itself falls behind (lag p99 up to 146 ms), so read those latencies as
+saturation of the whole laptop, not of the proxy.
 
 ## Concurrency profile
 
@@ -574,18 +549,17 @@ client's intent.
 
 ![delivered rate and p99 against requests in flight](../bench/curve-concurrency.svg)
 
-| Requests in flight | Delivered req/s | p50 ms | p99 ms | Streams live at proxy |
+| Requests in flight | Delivered req/s | p50 ms | p99 ms | Peak streams at proxy |
 |---:|---:|---:|---:|---:|
-| 1,000 | 23,959 | 41.6 | 45.1 | 503 |
-| 4,000 | 30,625 | 140.8 | 147.7 | 1,526 |
-| 10,000 | 52,940 | 184.1 | 218.6 | **8,119** |
-| 20,000 | 53,600 | 377.4 | 411.6 | **17,872** |
+| 1,000 | 21,297 | 46.6 | 54.3 | 936 |
+| 4,000 | 25,648 | 158.1 | 190.1 | 1,477 |
+| 10,000 | 49,771 | 200.9 | 279.8 | 8,053 |
+| 20,000 | 51,443 | 387.8 | 484.4 | **8,073** |
 
-**17,872 streams open simultaneously**, at 53,600 req/s, with zero failures —
-which is what backs the "10,000+ concurrent streams" claim, measured at the
-proxy rather than asserted by the client. Delivered rate flattens at ~53k
-between the last two rows while concurrency doubles: past that point more
-in-flight requests buy queue depth, not throughput.
+**8,073 streams open simultaneously** at 51,443 req/s with zero failures.
+Delivered rate flattens between the last two rows while concurrency doubles: past
+that point more in-flight requests buy queue depth, not throughput. The memory
+profile below turns the load up much further.
 
 ## Memory profile — what concurrency costs
 
@@ -770,6 +744,8 @@ the moment demand arrives. `bench/claims.py` counts from the first request, with
 
 The rates drift by more than those differences within either arm. The three causes
 are in the [ADR 0023 amendment](../docs/adr/0023-admission-by-settings.md).
+A later fix (commit `180d196`) placed bursts by the streams already leased and
+records none failing; no burst failed in the EC2 comparison above.
 
 **The 2.2x in commit `1e90840` does not reproduce.** It reported failures falling
 from 7,540 to 3,376 over eight 500 x 40 runs. Repeating it with 3 s of warm-up and
@@ -778,6 +754,9 @@ failures at this shape are too rare and too clustered for eight runs to support 
 ratio, so that figure should not be quoted.
 
 ## Tuning pass 1 — flow-control windows
+
+> Taken before streams started at 64 KiB and grew to 256 KiB
+> ([ADR 0014](../docs/adr/0014-flow-control-windows.md), 2026-12-30).
 
 The windows were *reasoned* from week 5 to week 8: 256 KiB per stream, a 1 MiB
 connection window, derived from the RFC and from arithmetic. `just tune` sweeps
@@ -869,11 +848,11 @@ atomics. The ADR's claim of "no new build-image cost" was simply wrong.
 
 | Claim | Number | Harness |
 |---|---|---|
-| Backend killed mid-load, 200k requests | **0 5xx**, 2 ejections, 247 retries rescued | `just attack` |
+| Backend killed twice under 20,000 req/s, on EC2 | 1,000,000 of 1,000,000 succeeded, 14 retries, 2 ejections | `bench/compare.py` |
 | Backend that accepts and then answers nothing | detected and ejected in ~2× `ping_idle`; requests get an answer instead of hanging | `core/tests/probe.rs` |
-| 5-minute soak, backend killed and restarted every 30 s | 13.0M requests, **0 5xx**, 1,177 retries, 16 ejections, 126 probes / 0 probe failures; RSS plateaued, every in-flight gauge settled to **0** | `just soak` |
+| 5-minute soak, backend killed and restarted every 30 s | 57.3M requests, **0 5xx**, 942 retries, 19 ejections; RSS plateaued, every in-flight gauge settled to **0** (all but the request count recorded only in commit `d734c31`) | `just soak` |
 | SIGTERM mid-load, 75k requests | **0 5xx**; a 20 MB response completed in full across it | manual; see `docs/adr/0018` — `just attack` has no SIGTERM section |
-| Rapid Reset flood beside ordinary load | attacker GOAWAYed; bystander p99 **11.65 → 8.11 ms** (unharmed) | `just attack` |
+| Rapid Reset flood | offending connection gets GOAWAY `ENHANCE_YOUR_CALM`, bystander still served; latency under attack not measured | `core/tests/rapid_reset.rs` |
 | Abuse-guard cost per frame | **below the noise floor**: 5.6 / 5.4 / 0.59 ns per call, and the guarded arm of `frame_dispatch` measured 272.6 ns against 273.7 ns unguarded — overlapping intervals, so the honest claim is "not measurable", not a percentage | `just bench-hot` |
 | Threshold headroom vs. legitimate traffic | **12.5×–20×**, measured | `just calibrate` |
 | Accounting invariants, 3,000 requests over every ending | 0 leases outstanding, 0 streams, 0 buffered, `latency_count == 3000` | `core/tests/invariants.rs` |
@@ -884,8 +863,8 @@ atomics. The ADR's claim of "no new build-image cost" was simply wrong.
 |---|---|
 | h2spec (RFC 9113), engine only | **146/146** |
 | h2spec, through the proxy to a real backend | **146/146** |
-| Test suite, debug | 260 passing |
-| Test suite, release | 260 passing |
+| Test suite, debug | 283 passing |
+| Test suite, release | 283 passing |
 | Fuzz targets (frame parser, HPACK decoder, guard) | build clean; **14.2M executions, zero crashes** on the unshaped frame-parser target (`docs/adr/0011`). The "8.5M+" previously quoted here is real but is the *week-2* number from a 10-second run (`docs/progress/week-2-completion.md`) — smaller, older, and not what the row was describing |
 | Abuse guard during conformance | `h2proxy_connections_terminated_total` = 0 — no false positive on legitimate traffic |
 
@@ -896,7 +875,9 @@ just curve        # the two profiles above; promotes bench/curve.csv and curve.s
 just tune         # the flow-control sweep
 just allocator    # the ADR 0010 A/B (needs Docker)
 just calibrate    # abuse thresholds vs legitimate traffic
-just attack       # Rapid Reset + backend kill, each with a control
+just attack       # a second load beside the first, and a backend kill
+just claims       # slow clients and cold bursts
+just ec2          # the deployed measurement (needs the AWS stack)
 just soak         # five minutes, backend dying throughout
 just bench-hot    # criterion micro-benchmarks
 just synth        # the CDK stack's template assertions

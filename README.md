@@ -173,9 +173,11 @@ core/        h2proxy-core, the hand-built protocol engine (library)
   service  proxy  pool  lb            what answers a stream, and where it goes
 h2proxyd/    the reverse-proxy daemon (binary): TLS, sockets, config, signals
 backend/     a tiny hyper h2c upstream, for the local dev loop and baselines
-bench/       load-test harness (h2load) and the committed reference baseline
+bench/       measurement harnesses (local, EC2, HAProxy/Envoy) and their results
+fuzz/        cargo-fuzz targets
 loadgen/     fixed-rate, coordinated-omission-correct HTTP/2 load generator
 infra/       the AWS CDK stack: VPC, NLBs, Graviton ASGs, ECR
+Documentation/  design document and the full results
 docs/notes/  condensed RFC 9113 / 7541 / 9218 + Rapid Reset notes
 docs/adr/    architecture decision records
 ```
@@ -207,7 +209,7 @@ just confirm     # re-measure a claim: both arms from one binary, and it refuses
                  # to state a ratio when the arms' observed ranges overlap
 just tune        # sweep the flow-control windows: bulk throughput against memory held
 just calibrate   # measure the abuse thresholds against legitimate traffic
-just attack      # Rapid Reset + backend-kill, with a control run to compare
+just attack      # a second load beside the first, and a backend kill, with a control run
 just soak        # five minutes with a backend dying and returning throughout
 ```
 
@@ -275,13 +277,15 @@ connections, measured **open-loop** from a third machine in the same zone:
 | Straight to the backends, no TLS | 0.31 ms | 0.45 ms | 0 of 18.0M |
 
 The proxy **and** TLS termination together add **0.53 ms** at p99. 60,000 was the
-top of the sweep, so the limit is somewhere above it. Raw rows:
+top of that sweep; a later build sustained 160,000 (below). Raw rows:
 [`bench/ec2.csv`](bench/ec2.csv); machines and commit:
 [`bench/ec2.txt`](bench/ec2.txt); harness: [`bench/ec2.py`](bench/ec2.py).
 
 ### Against HAProxy and Envoy
 
-The same `c7g.xlarge`, the same load, 4 threads each. Each rival ran in two
+A later session: the same machine types in another zone, a newer build, and
+traffic straight to the backends, so do not compare these figures with the ones
+above. All on one `c7g.xlarge`, 4 threads each. Each rival ran in two
 configurations, stock and tuned, and each row shows the better one:
 
 | | h2proxy | HAProxy 3.2 | Envoy 1.36 |
@@ -354,32 +358,31 @@ runs each:
 The open-loop generator reproduces it, and the causes are in
 [ADR 0023](docs/adr/0023-admission-by-settings.md)
 ([`bench/overload-open.csv`](bench/overload-open.csv),
-[`bench/overload.csv`](bench/overload.csv)).
+[`bench/overload.csv`](bench/overload.csv)). A later fix placed bursts by the
+streams already leased (commit `180d196`, which records none failing), and no
+burst failed in the [EC2 comparison](Documentation/RESULTS.md#ec2-against-haproxy-and-envoy).
 
 ### Resilience, measured
 
-The soak row below was read from a counter that could not see the 5xx this
-proxy writes *itself*: `ProxyStats::response` was wired only to responses
-arriving from a backend, so the 502 for a dead upstream and the 503 for a full
-queue reached clients uncounted. That is fixed and pinned by a test, and the
-soak is re-measured with a counter that works — the claim held, but it had never
-been tested. The attack rows were never affected, because their status counts
-come from `h2load` at the client rather than from the proxy's own metrics.
+The soak was first read from a counter that could not see the 5xx this proxy
+writes *itself*: `ProxyStats::response` was wired only to responses arriving from
+a backend, so the 502 for a dead upstream and the 503 for a full queue reached
+clients uncounted. That is fixed, pinned by a test, and the soak was re-measured.
 
 | Claim | Number |
 |---|---|
-| Backend killed mid-load, 200k requests | **200,000 / 200,000 succeeded**, 0 5xx; 40 retries carried the in-flight requests to the surviving backend. The run is 1.5 s, too short for the health policy to eject, so this measures the retry path rather than ejection ([`bench/attack.txt`](bench/attack.txt)) |
+| Backend killed twice under 20,000 req/s, on EC2 | **1,000,000 / 1,000,000 succeeded**; 14 retries, 2 ejections ([`bench/compare.txt`](bench/compare.txt), the build without the allocator's arena cap) |
 | Backend that accepts and then answers nothing | detected and ejected in ~2× `ping_idle`; the request gets an answer instead of hanging |
-| 5-minute soak, a backend killed and restarted every 30 s | **57.3M requests, 0 5xx**, 942 retries, 19 ejections; RSS plateaued (+0.1%) and every in-flight gauge settled to **0** ([`bench/soak.txt`](bench/soak.txt)). Re-measured after the 5xx counter was fixed — see below |
+| 5-minute soak, a backend killed and restarted every 30 s | **57.3M requests** ([`bench/soak.txt`](bench/soak.txt)); **0 5xx**, 942 retries, 19 ejections, RSS plateaued (+0.1%) and every in-flight gauge settled to **0** (recorded in commit `d734c31`; the file keeps only the daemon's log) |
 | SIGTERM mid-load, 75k requests (manual run, see ADR 0018, not `just attack`) | **0 5xx**; a 20 MB response completed in full across it |
-| Rapid Reset flood beside ordinary load | attacker GOAWAYed; bystander p99 **11.65 ms → 8.11 ms** (unharmed) |
+| Rapid Reset flood | the offending connection gets GOAWAY `ENHANCE_YOUR_CALM` and a bystander is still served ([`core/tests/rapid_reset.rs`](core/tests/rapid_reset.rs)); latency under attack has not been measured |
 | Abuse guard cost per frame | **below the noise floor** of frame dispatch: 5.6 / 5.4 / 0.59 ns per call, confidence intervals overlapping |
 | Threshold headroom vs. legitimate traffic | 12.5x–20x, measured |
-| Throughput, before vs. after all of week 7 | 82,985 → 86,711 req/s, **no measurable cost** |
-| Flow-control windows, swept | defaults kept: 96% of the best bulk throughput at ~28% of the memory |
+| Throughput, before vs. after all of week 7 | 82,985 ([`bench/proxy-baseline.csv`](bench/proxy-baseline.csv)) → 86,711 req/s (not committed), **no measurable cost** |
+| Flow-control windows, swept | 1 MiB / 256 KiB reached 93% of the best bulk throughput; streams now start at 64 KiB and grow to 256 KiB ([ADR 0014](docs/adr/0014-flow-control-windows.md)) |
 | jemalloc vs musl's allocator, on the laptop | latency difference inside the noise, RSS **13× higher**. On Graviton it more than doubled the highest rate, so the image now uses it, [with its arenas capped](docs/adr/0010-jemalloc-allocator.md) |
 
-The last row is the one that took discipline: the through-proxy baseline was
+The before-and-after throughput row is the one that took discipline: the baseline was
 captured *before* any week-7 code landed, because once the guard is in the frame
 path the pre-hardening number is gone. Capturing it is also what found a
 release-only flow-control bug that six weeks of green tests had missed. The
@@ -404,10 +407,10 @@ reaches for an account fails the build
 generated bootstrap script instead of matching it as text, which is how a shell
 quoting bug that would have started no container was caught.
 
-The proxy ships as a **3.19 MB `scratch` image** built for `linux/arm64` from a
+The proxy ships as a **2.99 MB (compressed) `scratch` image** built for `linux/arm64` from a
 statically linked musl binary. The same Dockerfile builds the backend and the
-load generator, so the three images cannot drift in libc, allocator or
-toolchain. [`infra/README.md`](infra/README.md) carries the deploy and teardown
+load generator, so the three images cannot drift in libc or toolchain; only the
+proxy gets jemalloc. [`infra/README.md`](infra/README.md) carries the deploy and teardown
 runbook, including the cost surface.
 
 ## License
