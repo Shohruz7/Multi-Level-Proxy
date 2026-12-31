@@ -12,7 +12,8 @@ as important — the exact conditions each one was taken under.
 >
 > **Two sections are not:** [EC2](#ec2-one-graviton-proxy) and
 > [EC2 against HAProxy and Envoy](#ec2-against-haproxy-and-envoy), measured on the
-> deployed stack in [`infra/`](../infra/). Nothing else here is a Graviton number.
+> deployed stack in [`infra/`](../infra/). Apart from the rows marked EC2, nothing else here is a
+> Graviton number.
 >
 > **What that costs, specifically.** Loopback flatters latency (no wire) and
 > punishes throughput (the generator steals cores). The knee below is where *this
@@ -533,7 +534,7 @@ steady state per step after a 3 s warm-up. `just curve` → `bench/curve.csv`.
 | 50,000 | 50,000 | 182.776 | 310.309 | 182.611 | 146.472 | 6,555 |
 
 **Zero failed requests at every step.** The knee is at **20,000 req/s with a
-corrected p99 of 0.372 ms**. Past it the proxy queues rather than sheds, so
+corrected p99 of 0.372 ms**. Past it
 delivered rate keeps tracking offered rate while latency climbs.
 
 The correction is between 0.03 and 0.22 ms up to the knee. In the last rows the
@@ -544,8 +545,8 @@ saturation of the whole laptop, not of the proxy.
 
 500 connections, closed loop (concurrency is set, not offered — in an open loop
 live streams are rate × latency, so offering more load raises the rate, not the
-concurrency). `streams live` is read from the proxy's **own** gauge, not the
-client's intent.
+concurrency). Peak streams is read from the proxy's **own** gauge, not the
+client's intent, so it is a floor (see the 2026-09-19 correction above).
 
 ![delivered rate and p99 against requests in flight](../bench/curve-concurrency.svg)
 
@@ -556,10 +557,9 @@ client's intent.
 | 10,000 | 49,771 | 200.9 | 279.8 | 8,053 |
 | 20,000 | 51,443 | 387.8 | 484.4 | **8,073** |
 
-**8,073 streams open simultaneously** at 51,443 req/s with zero failures.
+**At least 8,073 streams open simultaneously** at 51,443 req/s with zero failures.
 Delivered rate flattens between the last two rows while concurrency doubles: past
-that point more in-flight requests buy queue depth, not throughput. The memory
-profile below turns the load up much further.
+that point more in-flight requests buy queue depth, not throughput.
 
 ## Memory profile — what concurrency costs
 
@@ -684,7 +684,7 @@ the peak to within tens of KiB, because a general-purpose allocator keeps freed
 pages rather than returning them. Paired with the active-stream gauge reading 0,
 it says the process is holding address space, not request state. Growth *across*
 cycles is what a leak looks like, and that is `bench/soak.sh`: five minutes, a
-backend killed every 30 s, RSS plateaued at +1.9%.
+backend killed every 30 s, RSS plateaued at +0.1%.
 
 **These numbers are quotable from this machine in a way the rates are not.** In
 the same runs, achieved throughput at 500 x 2 varied 24,560 / 36,856 / 39,304
@@ -777,13 +777,12 @@ slow reader at each point.
 | 16 MiB | 256 KiB | 246.6 | 262 KB | 0 |
 | 16 MiB | 1 MiB | 278.7 | 902 KB | 0 |
 
-**Outcome: the defaults are kept, and now they are measured rather than
-reasoned.** 1 MiB / 256 KiB delivers 274 MiB/s — within 7% of the best point in
-the sweep — while holding 262 KB in the bridge, roughly a quarter of what the
-fastest settings hold. Raising the stream window to 1 MiB buys about 5% more
-bulk throughput for 3.5× the memory the bridge may hold for a stalled client. On
-a proxy whose headline property is bounded memory, that is the wrong side of the
-trade.
+**Outcome at the time: the defaults were kept, and now they were measured rather
+than reasoned.** 1 MiB / 256 KiB delivered 274 MiB/s, within 7% of the best point
+in the sweep (1 MiB / 1 MiB, 294 MiB/s), with a bridge peak of 262 KB against
+that point's 328 KB. A 1 MiB stream window bought 7% more bulk throughput at this
+connection window for 1.25 times the bridge peak; at 4 and 16 MiB connection
+windows the peak reached about 900 KB.
 
 Three things this sweep taught that the numbers alone do not show:
 
@@ -844,7 +843,7 @@ could have been found by reading the Dockerfile — including aarch64 GCC's defa
 `__getauxval` and makes jemalloc's configure conclude the platform has no
 atomics. The ADR's claim of "no new build-image cost" was simply wrong.
 
-## Resilience (week 7 harnesses, unchanged)
+## Resilience
 
 | Claim | Number | Harness |
 |---|---|---|

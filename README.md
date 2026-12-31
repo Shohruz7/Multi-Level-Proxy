@@ -300,8 +300,8 @@ No proxy failed a request in these runs. The p99 lead over HAProxy is too small 
 matter; the CPU and the highest rate are not. Ranges, method and caveats are in
 [RESULTS.md](Documentation/RESULTS.md#ec2-against-haproxy-and-envoy).
 
-Everything below was measured on a laptop, sharing its cores with the generator
-and the backend.
+Unless marked EC2, everything below was measured on a laptop, sharing its cores
+with the generator and the backend.
 
 ### The curve
 
