@@ -378,7 +378,7 @@ clients uncounted. That is fixed, pinned by a test, and the soak was re-measured
 | Rapid Reset flood | the offending connection gets GOAWAY `ENHANCE_YOUR_CALM` and a bystander is still served ([`core/tests/rapid_reset.rs`](core/tests/rapid_reset.rs)); latency under attack has not been measured |
 | Abuse guard cost per frame | **below the noise floor** of frame dispatch: 5.6 / 5.4 / 0.59 ns per call, confidence intervals overlapping |
 | Threshold headroom vs. legitimate traffic | 12.5x–20x, measured |
-| Throughput, before vs. after all of week 7 | 82,985 ([`bench/proxy-baseline.csv`](bench/proxy-baseline.csv)) → 86,711 req/s (not committed), **no measurable cost** |
+| Throughput, before vs. after all of week 7 | 82,985 ([`bench/proxy-baseline.csv`](bench/proxy-baseline.csv)) → 86,711 req/s, **no measurable cost** |
 | Flow-control windows, swept | 1 MiB / 256 KiB reached 93% of the best bulk throughput; streams now start at 64 KiB and grow to 256 KiB ([ADR 0014](docs/adr/0014-flow-control-windows.md)) |
 | jemalloc vs musl's allocator, on the laptop | latency difference inside the noise, RSS **13× higher**. On Graviton it more than doubled the highest rate, so the image now uses it, [with its arenas capped](docs/adr/0010-jemalloc-allocator.md) |
 

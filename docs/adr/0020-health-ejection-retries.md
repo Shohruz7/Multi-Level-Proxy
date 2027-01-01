@@ -64,7 +64,7 @@ response, so `intercept` reported every dead connection to health as a
 **success**. Health checking was present, unit-tested, and completely inert —
 killing one of two backends under load produced 36,632 5xx out of 200,000
 requests with the ejection counter at zero. After the split: **0 5xx**, 2
-ejections, 247 retries.
+ejections.
 
 ### Active probing: the failure that produces no failures
 
